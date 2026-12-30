@@ -1,0 +1,389 @@
+/// Unit and integration tests for EDI auto-detection, zero-alloc X12 delimiter peeking,
+/// real production ASC X12 interchanges (850 PO, 837P Healthcare Claim 5010, custom delimiters),
+/// envelope & control-count validation, negative integrity cases, 997 ACK generation, and canonical formatting.
+namespace edi_x12_edifact
+
+// --- Fixtures ---
+
+priv const SAMPLE_X12_850_4010: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~\nGS*PO*ACMEBUYER*GLOBALSUPPLIER*20260115*1430*101*X*004010~\nST*850*0001~\nBEG*00*SA*PO-2026-0001**20260115~\nN1*BY*ACME CORPORATION*92*0012345~\nN1*ST*ACME WAREHOUSE NORTH*92*0098765~\nPO1*1*25*EA*19.95*PE*VP*WIDGET-A1~\nPO1*2*10*CS*140.00*PE*VP*GASKET-B9~\nCTT*2*35~\nSE*8*0001~\nST*850*0002~\nBEG*00*NE*PO-2026-0002**20260115~\nPO1*1*5*EA*499.00*PE*VP*MOTOR-X5~\nCTT*1*5~\nSE*5*0002~\nGE*2*101~\nIEA*1*000000905~"
+
+priv const SAMPLE_X12_837P_5010: str = "ISA*00*          *00*          *ZZ*SUBMITTERID    *ZZ*PAYERID        *260201*0915*^*00501*000001234*1*P*:~GS*HC*SUBMITTERID*PAYERID*20260201*0915*42*X*005010X222A1~ST*837*0001*005010X222A1~BHT*0019*00*CLAIM-BATCH-01*20260201*0915*CH~NM1*41*2*METRO CLINIC*****46*987654321~CLM*PAT-9001*250.00***11:B:1*Y*A*Y*Y~HI*ABK:E119^ABF:I10^ABF:E785~SV1*HC:99213:25*150.00*UN*1***1:2~SV1*HC:36415*100.00*UN*1***1~SE*8*0001~GE*1*42~IEA*1*000001234~"
+
+priv const SAMPLE_X12_850_CUSTOM_PIPE_NL: str = "ISA|00|          |00|          |01|123456789      |01|987654321      |260310|0800|U|00401|000000777|0|T|>\nGS|PO|123456789|987654321|20260310|0800|77|X|004010\nST|850|0001\nBEG|00|SA|CUST-PO-77||20260310\nPO1|1|100|EA|4.50|PE|SKU|BOLT>M8>SS\nCTT|1|100\nSE|5|0001\nGE|1|77\nIEA|1|000000777\n"
+
+// --- Detection & Peeking Tests ---
+
+test "detect: identifies X12, EDIFACT (with/without UNA), BOM/whitespace, and Unknown" {
+    assert detect_edi_format_str(SAMPLE_X12_850_4010) == .X12
+    assert detect_edi_format_str(SAMPLE_X12_837P_5010) == .X12
+    assert detect_edi_format_str(SAMPLE_X12_850_CUSTOM_PIPE_NL) == .X12
+    assert detect_edi_format_str("\u{FEFF}  \r\n") == .Unknown
+
+    // Leading UTF-8 BOM + whitespace before X12 ISA
+    let bom_x12: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    bom_x12.push_byte(239u8)
+    bom_x12.push_byte(187u8)
+    bom_x12.push_byte(191u8)
+    bom_x12.push_str("\r\n")
+    bom_x12.push_str(SAMPLE_X12_850_4010)
+    assert detect_edi_format(bom_x12.view_of()) == .X12
+
+    // EDIFACT with and without UNA
+    assert detect_edi_format_str("UNA:+.? 'UNB+UNOC:3+S+R+260101:1200+1'") == .Edifact
+    assert detect_edi_format_str("UNB+UNOA:3+SENDER+RECEIVER+260101:1200+1'") == .Edifact
+
+    // Non-EDI payloads
+    assert detect_edi_format_str("") == .Unknown
+    assert detect_edi_format_str("   \r\n\t  ") == .Unknown
+    assert detect_edi_format_str("{\"format\": \"json\"}") == .Unknown
+    assert detect_edi_format_str("ISA is a standard") == .Unknown
+    assert detect_edi_format_str("UNAVAILABLE") == .Unknown
+}
+
+test "peek_x12_delimiters: extracts exact 4010, 5010, and custom pipe/gt/newline delimiters" {
+    let d4010: X12Delimiters = peek_x12_delimiters_str(SAMPLE_X12_850_4010)?
+    assert d4010.element == 42u8 // '*'
+    assert d4010.repetition == .None // v00401 ISA11 = 'U' is NOT a repetition separator
+    assert d4010.isa11_byte == 85u8 // 'U'
+    assert d4010.component == 58u8 // ':'
+    assert d4010.segment == 126u8 // '~'
+
+    let d5010: X12Delimiters = peek_x12_delimiters_str(SAMPLE_X12_837P_5010)?
+    assert d5010.element == 42u8 // '*'
+    assert d5010.repetition == .Some(94u8) // '^' active in v00501
+    assert d5010.isa11_byte == 94u8 // '^'
+    assert d5010.component == 58u8 // ':'
+    assert d5010.segment == 126u8 // '~'
+
+    let d_custom: X12Delimiters = peek_x12_delimiters_str(SAMPLE_X12_850_CUSTOM_PIPE_NL)?
+    assert d_custom.element == 124u8 // '|'
+    assert d_custom.repetition == .None
+    assert d_custom.component == 62u8 // '>'
+    assert d_custom.segment == 10u8 // '\n'
+}
+
+// --- Production X12 Parsing & Validation Tests ---
+
+test "x12: parse & validate multi-transaction 850 Purchase Order (v4010)" {
+    let ic: X12Interchange = parse_and_validate_x12(SAMPLE_X12_850_4010)?
+    assert ic.version() == "00401"
+    assert ic.control_number() == "000000905"
+    assert ic.sender_id() == "ACMEBUYER      "
+    assert ic.receiver_id() == "GLOBALSUPPLIER "
+    assert ic.groups.len() == 1u64
+
+    let g: view X12FunctionalGroup = ic.groups[0u64]
+    assert g.functional_id_code() == "PO"
+    assert g.control_number() == "101"
+    assert g.version_release() == "004010"
+    assert g.transactions.len() == 2u64
+
+    let tx1: view X12Transaction = g.transactions[0u64]
+    assert tx1.transaction_set_id() == "850"
+    assert tx1.control_number() == "0001"
+    assert tx1.implementation_reference() == .None
+    assert tx1.segment_count() == 8u64
+    assert tx1.segments.len() == 6u64
+    assert tx1.segments[0u64].id == "BEG"
+    assert tx1.segments[0u64].field_str(3u64) == .Some("PO-2026-0001")
+    // Verify 'U' in "ACMEBUYER" / "GLOBALSUPPLIER" / "WAREHOUSE" was NOT split in 4010!
+    assert tx1.segments[2u64].field_str(2u64) == .Some("ACME WAREHOUSE NORTH")
+    assert tx1.find_segments("PO1").len() == 2u64
+
+    let tx2: view X12Transaction = g.transactions[1u64]
+    assert tx2.transaction_set_id() == "850"
+    assert tx2.control_number() == "0002"
+    assert tx2.segment_count() == 5u64
+
+    assert x12_transaction_name("850") == .Some("Purchase Order")
+    assert x12_transaction_name("837") == .Some("Health Care Claim")
+    assert x12_transaction_name("997") == .Some("Functional Acknowledgment")
+    assert x12_transaction_name("999") == .Some("Implementation Acknowledgment")
+}
+
+test "x12: parse & validate 837P Healthcare Claim (v5010) with composites ':' and repetitions '^'" {
+    let ic: X12Interchange = parse_and_validate_x12(SAMPLE_X12_837P_5010)?
+    assert ic.version() == "00501"
+    assert ic.delimiters.repetition == .Some(94u8)
+    assert ic.groups.len() == 1u64
+
+    let tx: view X12Transaction = ic.groups[0u64].transactions[0u64]
+    assert tx.transaction_set_id() == "837"
+    assert tx.implementation_reference() == .Some("005010X222A1")
+    assert tx.segment_count() == 8u64
+
+    // CLM*PAT-9001*250.00***11:B:1*Y*A*Y*Y~ -> CLM05 is composite ["11", "B", "1"]
+    let clm: view X12Segment = tx.segments[2u64]
+    assert clm.id == "CLM"
+    assert clm.field_str(1u64) == .Some("PAT-9001")
+    assert clm.field_str(2u64) == .Some("250.00")
+    assert clm.component_str(5u64, 1u64) == .Some("11")
+    assert clm.component_str(5u64, 2u64) == .Some("B")
+    assert clm.component_str(5u64, 3u64) == .Some("1")
+
+    // HI*ABK:E119^ABF:I10^ABF:E785~ -> HI01 has 3 repetitions, each a 2-component composite!
+    let hi: view X12Segment = tx.segments[3u64]
+    assert hi.id == "HI"
+    let .Some(hi01) = hi.element(1u64) else { assert false; return }
+    assert hi01.is_repeated()
+    assert hi01.is_composite()
+    assert hi01.repetitions.len() == 3u64
+    assert hi01.repetition_component(0u64, 0u64) == .Some("ABK")
+    assert hi01.repetition_component(0u64, 1u64) == .Some("E119")
+    assert hi01.repetition_component(1u64, 0u64) == .Some("ABF")
+    assert hi01.repetition_component(1u64, 1u64) == .Some("I10")
+    assert hi01.repetition_component(2u64, 0u64) == .Some("ABF")
+    assert hi01.repetition_component(2u64, 1u64) == .Some("E785")
+
+    // SV1*HC:99213:25*150.00*UN*1***1:2~
+    let sv1: view X12Segment = tx.segments[4u64]
+    assert sv1.id == "SV1"
+    assert sv1.component_str(1u64, 1u64) == .Some("HC")
+    assert sv1.component_str(1u64, 2u64) == .Some("99213")
+    assert sv1.component_str(1u64, 3u64) == .Some("25")
+    assert sv1.component_str(7u64, 1u64) == .Some("1")
+    assert sv1.component_str(7u64, 2u64) == .Some("2")
+
+    // Canonical wire formatting round-trip matches original byte-for-byte
+    assert format_x12(ic) == SAMPLE_X12_837P_5010
+}
+
+test "x12: parse & format custom delimiters ('|', '>', '\\n') and CRLF/LF pretty output" {
+    let ic: X12Interchange = parse_and_validate_x12(SAMPLE_X12_850_CUSTOM_PIPE_NL)?
+    assert ic.delimiters.element == 124u8
+    assert ic.delimiters.component == 62u8
+    assert ic.delimiters.segment == 10u8
+
+    let po1: view X12Segment = ic.groups[0u64].transactions[0u64].segments[1u64]
+    assert po1.id == "PO1"
+    assert po1.component_str(7u64, 1u64) == .Some("BOLT")
+    assert po1.component_str(7u64, 2u64) == .Some("M8")
+    assert po1.component_str(7u64, 3u64) == .Some("SS")
+
+    // Formatting with segment terminator '\n' must NOT double newlines even when line_ending = .Lf
+    let compact: str = format_x12(ic)
+    let pretty_nl: str = format_x12_with(ic, X12FormatOptions { line_ending: .Lf })
+    assert compact == SAMPLE_X12_850_CUSTOM_PIPE_NL
+    assert pretty_nl == SAMPLE_X12_850_CUSTOM_PIPE_NL
+    assert parse_and_validate_x12(compact)? == ic
+
+    // Formatting standard '~' interchange with CRLF and LF line endings round-trips cleanly
+    let ic837: X12Interchange = parse_and_validate_x12(SAMPLE_X12_837P_5010)?
+    let with_lf: str = format_x12_with(ic837, X12FormatOptions { line_ending: .Lf })
+    let with_crlf: str = format_x12_with(ic837, X12FormatOptions { line_ending: .CrLf })
+    assert with_lf.contains("~\n")
+    assert with_crlf.contains("~\r\n")
+    assert parse_and_validate_x12(with_lf)? == ic837
+    assert parse_and_validate_x12(with_crlf)? == ic837
+}
+
+test "x12: parse_x12_stream decodes concatenated interchanges" {
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1200u64)
+    combined.push_str(SAMPLE_X12_850_4010)
+    combined.push_str("\r\n")
+    combined.push_str(SAMPLE_X12_837P_5010)
+    let list: Vec<X12Interchange> = parse_x12_stream(combined.view_of())?
+    assert list.len() == 2u64
+    assert list[0u64].control_number() == "000000905"
+    assert list[1u64].control_number() == "000001234"
+    validate_x12(list[0u64])?
+    validate_x12(list[1u64])?
+}
+
+// --- Negative Integrity & Malformed Input Tests ---
+
+test "x12 negative: truncated ISA (< 106 bytes) and bad separator positions" {
+    let short_isa: str = "ISA*00*          *00*          *ZZ*SHORT"
+    let r1: Result<X12Delimiters, EdiError> = try peek_x12_delimiters_str(short_isa)
+    assert r1 == .Err(.TruncatedIsa { expected: 106u64, found: short_isa.len() })
+
+    let r2: Result<X12Interchange, EdiError> = try parse_x12_str(short_isa)
+    assert r2 == .Err(.TruncatedIsa { expected: 106u64, found: short_isa.len() })
+
+    // 106 bytes where offset 6 is NOT '*'
+    let bad_sep: str = "ISA*00X          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~"
+    let r3: Result<X12Delimiters, EdiError> = try peek_x12_delimiters_str(bad_sep)
+    assert r3 == .Err(.InvalidIsaFieldSeparator { at: 6u64 })
+
+    // Conflicting delimiters (component sep == element sep '*')
+    let conflict: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P**~"
+    let r4: Result<X12Delimiters, EdiError> = try peek_x12_delimiters_str(conflict)
+    assert r4 == .Err(.ConflictingDelimiters { at: 0u64 })
+}
+
+test "x12 negative: control number mismatches (ISA13 != IEA02, GS06 != GE02, ST02 != SE02)" {
+    // 1. ISA13 ('000000905') != IEA02 ('000000999')
+    let bad_iea_ctrl: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*3*0001~GE*1*1~IEA*1*000000999~"
+    let ic1: X12Interchange = parse_x12_str(bad_iea_ctrl)?
+    let v1: Result<(), EdiError> = try validate_x12(ic1)
+    assert v1 == .Err(.ControlNumberMismatch { scope: .X12Interchange, index: 0u64 })
+
+    // 2. GS06 ('1') != GE02 ('2')
+    let bad_ge_ctrl: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*3*0001~GE*1*2~IEA*1*000000905~"
+    let ic2: X12Interchange = parse_x12_str(bad_ge_ctrl)?
+    let v2: Result<(), EdiError> = try validate_x12(ic2)
+    assert v2 == .Err(.ControlNumberMismatch { scope: .X12Group, index: 0u64 })
+
+    // 3. ST02 ('0001') != SE02 ('0002')
+    let bad_se_ctrl: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*3*0002~GE*1*1~IEA*1*000000905~"
+    let ic3: X12Interchange = parse_x12_str(bad_se_ctrl)?
+    let v3: Result<(), EdiError> = try validate_x12(ic3)
+    assert v3 == .Err(.ControlNumberMismatch { scope: .X12Transaction, index: 0u64 })
+}
+
+test "x12 negative: wrong control counts (SE01, GE01, IEA01) and ISA field syntax errors" {
+    // 1. SE01 says 99 segments, actual is 3
+    let bad_se_cnt: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*99*0001~GE*1*1~IEA*1*000000905~"
+    let v1: Result<(), EdiError> = try validate_x12(parse_x12_str(bad_se_cnt)?)
+    assert v1 == .Err(.CountMismatch { scope: .X12Transaction, index: 0u64, declared: 99u64, actual: 3u64 })
+
+    // 2. GE01 says 3 transactions, actual is 1
+    let bad_ge_cnt: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*3*0001~GE*3*1~IEA*1*000000905~"
+    let v2: Result<(), EdiError> = try validate_x12(parse_x12_str(bad_ge_cnt)?)
+    assert v2 == .Err(.CountMismatch { scope: .X12Group, index: 0u64, declared: 3u64, actual: 1u64 })
+
+    // 3. IEA01 says 2 groups, actual is 1
+    let bad_iea_cnt: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*3*0001~GE*1*1~IEA*2*000000905~"
+    let v3: Result<(), EdiError> = try validate_x12(parse_x12_str(bad_iea_cnt)?)
+    assert v3 == .Err(.CountMismatch { scope: .X12Interchange, index: 0u64, declared: 2u64, actual: 1u64 })
+
+    // 4. Invalid ISA09 month (month 13) and ISA15 usage indicator ('X')
+    let bad_isa09: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *261315*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~SE*2*0001~GE*1*1~IEA*1*000000905~"
+    let v4: Result<(), EdiError> = try validate_x12(parse_x12_str(bad_isa09)?)
+    assert v4 == .Err(.InvalidIsaFieldValue { field: 9u8 })
+
+    let bad_isa15: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*X*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~SE*2*0001~GE*1*1~IEA*1*000000905~"
+    let v5: Result<(), EdiError> = try validate_x12(parse_x12_str(bad_isa15)?)
+    assert v5 == .Err(.InvalidIsaFieldValue { field: 15u8 })
+
+    // 5. Programmatically mutated ISA06 length (14 chars instead of 15)
+    let ic_mut: X12Interchange = parse_x12_str(SAMPLE_X12_850_4010)?
+    let bad_isa: X12Segment = ic_mut.isa
+    bad_isa.elements[5u64] = X12Element.simple("TOO_SHORT")
+    let broken_ic: X12Interchange = X12Interchange {
+        delimiters: ic_mut.delimiters,
+        isa: bad_isa,
+        groups: ic_mut.groups,
+        iea: ic_mut.iea,
+    }
+    let v6: Result<(), EdiError> = try validate_x12(broken_ic)
+    assert v6 == .Err(.InvalidIsaFieldLength { field: 6u8, expected: 15u64, found: 9u64 })
+}
+
+test "x12 negative: missing trailers, unexpected segments, unterminated segment" {
+    // Missing IEA
+    let no_iea: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~SE*2*0001~GE*1*1~"
+    let r1: Result<X12Interchange, EdiError> = try parse_x12_str(no_iea)
+    assert r1 == .Err(.MissingEnvelopeSegment { scope: .X12Interchange, at: no_iea.len() })
+
+    // ST outside GS
+    let st_outside: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~ST*850*0001~SE*2*0001~IEA*0*000000905~"
+    let r2: Result<X12Interchange, EdiError> = try parse_x12_str(st_outside)
+    assert r2.is_err()
+
+    // Unterminated final segment
+    let unterm: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~IEA*0*000000905"
+    let r3: Result<X12Interchange, EdiError> = try parse_x12_str(unterm)
+    assert r3 == .Err(.UnterminatedSegment { at: 106u64 })
+}
+
+// --- 997 Functional Acknowledgement Tests ---
+
+test "x12: build_x12_997 generates valid Accepted (A), Partial (P), and Rejected (R) ACKs" {
+    // 1. All-accepted multi-transaction 850 interchange
+    let orig: X12Interchange = parse_and_validate_x12(SAMPLE_X12_850_4010)?
+    let ack: X12Interchange = build_x12_997(
+        orig,
+        X12AckOptions {
+            interchange_control_number: "000000997",
+            group_control_number: "997",
+            date_ccyymmdd: "20260115",
+            time_hhmm: "1435",
+            include_ak2_for_accepted: true,
+        },
+    )?
+    validate_x12(ack)?
+    // Sender & receiver swapped
+    assert ack.sender_id() == "GLOBALSUPPLIER "
+    assert ack.receiver_id() == "ACMEBUYER      "
+    assert ack.control_number() == "000000997"
+    assert ack.groups.len() == 1u64
+    assert ack.groups[0u64].functional_id_code() == "FA"
+
+    let ack_tx: view X12Transaction = ack.groups[0u64].transactions[0u64]
+    assert ack_tx.transaction_set_id() == "997"
+    // Body: AK1, AK2(0001), AK5(A), AK2(0002), AK5(A), AK9(A,2,2,2) => 6 body + ST + SE = 8 segments
+    assert ack_tx.segment_count() == 8u64
+    assert ack_tx.segments[0u64].id == "AK1"
+    assert ack_tx.segments[0u64].field_str(1u64) == .Some("PO")
+    assert ack_tx.segments[0u64].field_str(2u64) == .Some("101")
+    let ak9: view X12Segment = ack_tx.segments[5u64]
+    assert ak9.id == "AK9"
+    assert ak9.field_str(1u64) == .Some("A")
+    assert ak9.field_str(2u64) == .Some("2")
+    assert ak9.field_str(3u64) == .Some("2")
+    assert ak9.field_str(4u64) == .Some("2")
+
+    // Wire round-trip of 997 ACK
+    let ack_wire: str = format_x12(ack)
+    assert parse_and_validate_x12(ack_wire)? == ack
+
+    // 2. Partial Acceptance (P): 2 transactions, tx #1 valid, tx #2 has wrong SE01 count -> AK5*R*4 and AK9*P*2*2*1
+    let partial_wire: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*ACMEBUYER*GLOBALSUPPLIER*20260115*1430*101*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*3*0001~ST*850*0002~BEG*00*SA*P2**20260115~SE*9*0002~GE*2*101~IEA*1*000000905~"
+    let partial_ic: X12Interchange = parse_x12_str(partial_wire)?
+    let partial_ack: X12Interchange = build_x12_997(partial_ic, X12AckOptions { include_ak2_for_accepted: false })?
+    validate_x12(partial_ack)?
+    let p_body: view Vec<X12Segment> = partial_ack.groups[0u64].transactions[0u64].segments
+    // Only rejected tx gets AK2+AK5 when include_ak2_for_accepted is false: AK1, AK2(0002), AK5(R,4), AK9(P,2,2,1)
+    assert p_body.len() == 4u64
+    assert p_body[1u64].id == "AK2"
+    assert p_body[1u64].field_str(2u64) == .Some("0002")
+    assert p_body[2u64].id == "AK5"
+    assert p_body[2u64].field_str(1u64) == .Some("R")
+    assert p_body[2u64].field_str(2u64) == .Some("4")
+    assert p_body[3u64].id == "AK9"
+    assert p_body[3u64].field_str(1u64) == .Some("P")
+    assert p_body[3u64].field_str(4u64) == .Some("1")
+
+    // 3. Rejected (R) on ST02 != SE02 -> AK5*R*7 and AK9*R*1*1*0
+    let rej_wire: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*ACMEBUYER*GLOBALSUPPLIER*20260115*1430*101*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*3*9999~GE*1*101~IEA*1*000000905~"
+    let rej_ack: X12Interchange = build_x12_997(parse_x12_str(rej_wire)?, X12AckOptions {})?
+    validate_x12(rej_ack)?
+    let r_body: view Vec<X12Segment> = rej_ack.groups[0u64].transactions[0u64].segments
+    assert r_body[2u64].id == "AK5"
+    assert r_body[2u64].field_str(1u64) == .Some("R")
+    assert r_body[2u64].field_str(2u64) == .Some("7")
+    assert r_body[3u64].id == "AK9"
+    assert r_body[3u64].field_str(1u64) == .Some("R")
+    assert r_body[3u64].field_str(4u64) == .Some("0")
+}
+
+test "x12: 810 Invoice, 835 Remittance, collect_x12_issues multi-error audit, and invalid UTF-8 rejection" {
+    // Real X12 810 Invoice + 835 Healthcare Remittance Advice in two functional groups inside one interchange
+    let multi_grp: str = "ISA*00*          *00*          *ZZ*VENDOR01       *ZZ*BUYER01        *260410*1120*^*00501*000005001*0*P*:~GS*IN*VENDOR01*BUYER01*20260410*1120*10*X*005010~ST*810*0001~BIG*20260410*INV-5001*20260401*PO-5001~IT1*1*10*EA*25.00**VP*SKU-100~TDS*25000~SE*5*0001~GE*1*10~GS*HP*PAYER01*PROV01*20260410*1120*20*X*005010X221A1~ST*835*0001~BPR*I*150.00*C*ACH*CCP*01*123456789*DA*987654321*1234567890**01*111111111*DA*222222222*20260410~TRN*1*TRACE-835-1*1234567890~CLP*CLM001*1*250.00*150.00*25.00*MC*ICN123~SVC*HC:99213*250.00*150.00~SE*6*0001~GE*1*20~IEA*2*000005001~"
+    let ic: X12Interchange = parse_and_validate_x12(multi_grp)?
+    assert ic.groups.len() == 2u64
+    assert ic.groups[0u64].functional_id_code() == "IN"
+    assert ic.groups[0u64].transactions[0u64].transaction_set_id() == "810"
+    assert ic.groups[1u64].functional_id_code() == "HP"
+    assert ic.groups[1u64].transactions[0u64].transaction_set_id() == "835"
+    assert ic.groups[1u64].transactions[0u64].segments[3u64].component_str(1u64, 2u64) == .Some("99213")
+    assert x12_transaction_name("810") == .Some("Invoice")
+    assert x12_transaction_name("835") == .Some("Health Care Claim Payment/Advice")
+    assert x12_transaction_name("856") == .Some("Ship Notice/Manifest (ASN)")
+
+    // Multi-issue audit: bad SE01 + ST02!=SE02 + GE01 + GS06!=GE02 + IEA01 + ISA13!=IEA02 -> 6 issues collected!
+    let multi_err: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~BEG*00*SA*P1**20260115~SE*99*9999~GE*9*9~IEA*9*000000999~"
+    let issues: Vec<ValidationIssue> = collect_x12_issues(parse_x12_str(multi_err)?)
+    assert issues.len() == 6u64
+    assert !issues[0u64].error.format().is_empty()
+
+    // Invalid UTF-8 bytes inside X12 segment body fail with InvalidUtf8
+    let bad_utf8: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    bad_utf8.push_str("ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~ST*850*0001~N1*BY*")
+    bad_utf8.push_byte(255u8)
+    bad_utf8.push_byte(254u8)
+    bad_utf8.push_str("~SE*3*0001~GE*1*1~IEA*1*000000905~")
+    let r_utf8: Result<X12Interchange, EdiError> = try parse_x12(bad_utf8.view_of())
+    assert r_utf8 is .Err(.InvalidUtf8 { .. })
+}

@@ -1,0 +1,348 @@
+/// Unit and integration tests for UN/EDIFACT (ISO 9735 Syntax v3/v4), release-character (`?`) codec,
+/// UNA peeking, ORDERS/INVOIC/UNG-UNE production messages, negative integrity checks,
+/// X12/EDIFACT fluent builders, and RFC 8259 JSON bridge verified via `std.json.decode`.
+namespace edi_x12_edifact
+
+// --- Production UN/EDIFACT Fixtures ---
+
+priv const SAMPLE_EDIFACT_ORDERS_UNA: str = "UNA:+.? '\nUNB+UNOC:3+4012345000009:14+4000004000002:14+260115:1430+00000000000778'\nUNH+1+ORDERS:D:96A:UN:EAN008'\nBGM+220+PO-2026-778+9'\nDTM+137:20260115:102'\nFTX+AAA+++NOTE?: 100?+20 ?'VIP?' CHECK??'\nNAD+BY+4012345000009::9'\nLIN+1++4000862141404:EN'\nQTY+21:48'\nPRI+AAA:12.50'\nUNS+S'\nCNT+2:1'\nUNT+11+1'\nUNZ+1+00000000000778'"
+
+priv const SAMPLE_EDIFACT_INVOIC_NO_UNA: str = "UNB+UNOA:3+SUPPLIER01:14+BUYER01:14+260201:0900+INVREF001'UNH+MSG001+INVOIC:D:01B:UN'BGM+380+INV-2026-001+9'DTM+137:20260201:102'CUX+2:EUR:4'MOA+77:1250.00'UNT+6+MSG001'UNZ+1+INVREF001'"
+
+// Custom UNA delimiters: component=';', element='=', decimal=',', release='!', reserved=' ', segment='~'
+priv const SAMPLE_EDIFACT_CUSTOM_UNA: str = "UNA;=,! ~UNB=UNOC;4=SENDER;14=RECEIVER;14=20260301;1015=CTRL42~UNH=M1=INVOIC;D;01B;UN~BGM=380=INV-42=9~FTX=AAA===TOTAL!=100!;TAX!~END!!~UNT=4=M1~UNZ=1=CTRL42~"
+
+// Functional grouping (UNG..UNE) with 2 messages
+priv const SAMPLE_EDIFACT_GROUPED: str = "UNA:+.? 'UNB+UNOC:3+HQ:14+DIST:14+260315:1800+IC-900'UNG+ORDERS+HQ+DIST+260315:1800+GRP-1+UN+D:96A'UNH+1+ORDERS:D:96A:UN'BGM+220+ORD-1+9'UNT+3+1'UNH+2+ORDERS:D:96A:UN'BGM+220+ORD-2+9'QTY+21:10'UNT+4+2'UNE+2+GRP-1'UNZ+1+IC-900'"
+
+// --- UNA Peeking & Release-Character Codec Tests ---
+
+test "edifact: peek_edifact_una extracts default, custom, v4, and no-UNA defaults" {
+    let p1: EdifactUnaPeek = peek_edifact_una_str(SAMPLE_EDIFACT_ORDERS_UNA)?
+    assert p1.has_una
+    assert p1.payload_offset == 9u64
+    assert p1.delimiters == EdifactDelimiters.default()
+
+    let p2: EdifactUnaPeek = peek_edifact_una_str(SAMPLE_EDIFACT_INVOIC_NO_UNA)?
+    assert !p2.has_una
+    assert p2.payload_offset == 0u64
+    assert p2.delimiters == EdifactDelimiters.default()
+
+    let p3: EdifactUnaPeek = peek_edifact_una_str(SAMPLE_EDIFACT_CUSTOM_UNA)?
+    assert p3.has_una
+    assert p3.delimiters.component == 59u8 // ';'
+    assert p3.delimiters.element == 61u8 // '='
+    assert p3.delimiters.decimal == 44u8 // ','
+    assert p3.delimiters.release == 33u8 // '!'
+    assert p3.delimiters.reserved == 32u8 // ' '
+    assert p3.delimiters.segment == 126u8 // '~'
+
+    // ISO 9735 v4 repetition separator '*'
+    let p4: EdifactUnaPeek = peek_edifact_una_str("UNA:+.?*'")?
+    assert p4.has_una
+    assert p4.delimiters == EdifactDelimiters.default_v4()
+}
+
+test "edifact: ISO 9735 §7.2 release character codec (?, ?:, ?+, ?', ??, ??', ???', ????')" {
+    let d: EdifactDelimiters = EdifactDelimiters.default()
+    assert edifact_escape("A:B+C'D?E", d) == "A?:B?+C?'D??E"
+    assert edifact_unescape("A?:B?+C?'D??E", d)? == "A:B+C'D?E"
+
+    // Trailing double '?' escapes '?' itself; trailing lone '?' fails with DanglingReleaseChar
+    assert edifact_unescape("OK??", d)? == "OK?"
+    assert edifact_unescape("????", d)? == "??"
+    let bad: Result<str, EdiError> = try edifact_unescape("DANGLING?", d)
+    assert bad == .Err(.DanglingReleaseChar { at: 8u64 })
+    let bad3: Result<str, EdiError> = try edifact_unescape("ODD???", d)
+    assert bad3 == .Err(.DanglingReleaseChar { at: 5u64 })
+
+    // Critical ISO 9735 parity check inside full segment stream:
+    // - `??'` MUST terminate the segment after a literal `?`!
+    // - `???'` MUST NOT terminate the segment (literal `?` + literal `'`)!
+    // - `????'` MUST terminate the segment after two literal `??`!
+    let parity_wire: str = "UNA:+.? 'UNB+UNOC:3+S+R+260101:0000+1'UNH+1+ORDERS:D:96A:UN'FTX+AAA+++ENDS WITH Q??'FTX+BBB+++MID???'STILL IN SEG'FTX+CCC+++TWO Q????'UNT+5+1'UNZ+1+1'"
+    let ic: EdifactInterchange = parse_and_validate_edifact(parity_wire)?
+    let segs: view Vec<EdifactSegment> = ic.messages[0u64].segments
+    assert segs.len() == 3u64
+    assert segs[0u64].component(4u64, 1u64) == .Some("ENDS WITH Q?")
+    assert segs[1u64].component(4u64, 1u64) == .Some("MID?'STILL IN SEG")
+    assert segs[2u64].component(4u64, 1u64) == .Some("TWO Q??")
+
+    // Re-formatting escapes back identically and re-parses identically!
+    let formatted: str = format_edifact(ic)
+    assert formatted == parity_wire
+    assert parse_and_validate_edifact(formatted)? == ic
+}
+
+// --- Production EDIFACT Parsing & Validation Tests ---
+
+test "edifact: parse & validate ORDERS with UNA, escaped FTX, and INVOIC without UNA" {
+    let orders: EdifactInterchange = parse_and_validate_edifact(SAMPLE_EDIFACT_ORDERS_UNA)?
+    assert orders.has_una
+    assert orders.syntax_id() == "UNOC"
+    assert orders.syntax_version() == "3"
+    assert orders.control_reference() == "00000000000778"
+    assert orders.groups.is_empty()
+    assert orders.messages.len() == 1u64
+
+    let m: view EdifactMessage = orders.messages[0u64]
+    assert m.reference_number() == "1"
+    assert m.message_type() == "ORDERS"
+    assert m.message_version() == .Some("D")
+    assert m.message_release() == .Some("96A")
+    assert m.segment_count() == 11u64
+    assert m.segments.len() == 9u64
+    // FTX+AAA+++NOTE?: 100?+20 ?'VIP?' CHECK??' -> unescaped!
+    assert m.segments[2u64].tag == "FTX"
+    assert m.segments[2u64].component(4u64, 1u64) == .Some("NOTE: 100+20 'VIP' CHECK?")
+    assert edifact_message_name("ORDERS") == .Some("Purchase Order Message")
+    assert edifact_message_name("INVOIC") == .Some("Invoice Message")
+    assert edifact_message_name("CONTRL") == .Some("Syntax and Service Report Message")
+
+    // INVOIC without UNA preserves has_una == false on compact format
+    let invoic: EdifactInterchange = parse_and_validate_edifact(SAMPLE_EDIFACT_INVOIC_NO_UNA)?
+    assert !invoic.has_una
+    assert invoic.messages[0u64].message_type() == "INVOIC"
+    assert format_edifact(invoic) == SAMPLE_EDIFACT_INVOIC_NO_UNA
+    // Explicit emit_una: .Some(true) prepends UNA:+.? '
+    let with_una: str = format_edifact_with(invoic, EdifactFormatOptions { emit_una: .Some(true), line_ending: .None })
+    assert with_una.starts_with("UNA:+.? 'UNB+")
+    assert parse_and_validate_edifact(with_una)?.has_una
+}
+
+test "edifact: custom UNA delimiters and UNG..UNE functional grouping" {
+    let custom: EdifactInterchange = parse_and_validate_edifact(SAMPLE_EDIFACT_CUSTOM_UNA)?
+    assert custom.has_una
+    assert custom.syntax_version() == "4"
+    assert custom.messages[0u64].segments[1u64].component(4u64, 1u64) == .Some("TOTAL=100;TAX~END!")
+    assert format_edifact(custom) == SAMPLE_EDIFACT_CUSTOM_UNA
+
+    let grouped: EdifactInterchange = parse_and_validate_edifact(SAMPLE_EDIFACT_GROUPED)?
+    assert grouped.messages.is_empty()
+    assert grouped.groups.len() == 1u64
+    assert grouped.groups[0u64].group_id() == "ORDERS"
+    assert grouped.groups[0u64].reference_number() == "GRP-1"
+    assert grouped.groups[0u64].messages.len() == 2u64
+    assert grouped.groups[0u64].messages[0u64].segment_count() == 3u64
+    assert grouped.groups[0u64].messages[1u64].segment_count() == 4u64
+    assert format_edifact(grouped) == SAMPLE_EDIFACT_GROUPED
+
+    // Stream parsing of concatenated EDIFACT interchanges
+    let stream_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600u64)
+    stream_buf.push_str(SAMPLE_EDIFACT_INVOIC_NO_UNA)
+    stream_buf.push_str("\n")
+    stream_buf.push_str(SAMPLE_EDIFACT_GROUPED)
+    let items: Vec<EdifactInterchange> = parse_edifact_stream(stream_buf.view_of())?
+    assert items.len() == 2u64
+    assert items[0u64].control_reference() == "INVREF001"
+    assert items[1u64].control_reference() == "IC-900"
+}
+
+// --- Negative UN/EDIFACT Integrity Tests ---
+
+test "edifact negative: invalid/truncated UNA, control ref mismatches, wrong UNT/UNE/UNZ counts, mixed grouping" {
+    // 1. Truncated UNA (< 9 bytes)
+    let r_trunc: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una_str("UNA:+.?")
+    assert r_trunc == .Err(.TruncatedUna { expected: 9u64, found: 7u64 })
+
+    // 2. Invalid UNA decimal mark ('x' instead of '.' or ',')
+    let r_bad_una: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una_str("UNA:+x? '")
+    assert r_bad_una == .Err(.InvalidUna { at: 3u64 })
+
+    // 3. Invalid UNA colliding delimiters (component == element '+')
+    let r_col_una: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una_str("UNA++.? '")
+    assert r_col_una == .Err(.InvalidUna { at: 3u64 })
+
+    // 4. UNB.0020 != UNZ.0020
+    let bad_unb_ref: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNH+1+ORDERS:D:96A:UN'UNT+2+1'UNZ+1+REF2'"
+    let v1: Result<(), EdiError> = try validate_edifact(parse_edifact_str(bad_unb_ref)?)
+    assert v1 == .Err(.ControlNumberMismatch { scope: .EdifactInterchange, index: 0u64 })
+
+    // 5. UNH.0062 != UNT.0062
+    let bad_unh_ref: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNH+1+ORDERS:D:96A:UN'UNT+2+99'UNZ+1+REF1'"
+    let v2: Result<(), EdiError> = try validate_edifact(parse_edifact_str(bad_unh_ref)?)
+    assert v2 == .Err(.ControlNumberMismatch { scope: .EdifactMessage, index: 0u64 })
+
+    // 6. UNG.0048 != UNE.0048
+    let bad_ung_ref: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNG+ORDERS+S+R+260101:0000+G1+UN+D:96A'UNH+1+ORDERS:D:96A:UN'UNT+2+1'UNE+1+G2'UNZ+1+REF1'"
+    let v3: Result<(), EdiError> = try validate_edifact(parse_edifact_str(bad_ung_ref)?)
+    assert v3 == .Err(.ControlNumberMismatch { scope: .EdifactGroup, index: 0u64 })
+
+    // 7. Wrong UNT.0074 segment count
+    let bad_unt_cnt: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNH+1+ORDERS:D:96A:UN'BGM+220+1'UNT+9+1'UNZ+1+REF1'"
+    let v4: Result<(), EdiError> = try validate_edifact(parse_edifact_str(bad_unt_cnt)?)
+    assert v4 == .Err(.CountMismatch { scope: .EdifactMessage, index: 0u64, declared: 9u64, actual: 3u64 })
+
+    // 8. Wrong UNE.0060 message count
+    let bad_une_cnt: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNG+ORDERS+S+R+260101:0000+G1+UN+D:96A'UNH+1+ORDERS:D:96A:UN'UNT+2+1'UNE+5+G1'UNZ+1+REF1'"
+    let v5: Result<(), EdiError> = try validate_edifact(parse_edifact_str(bad_une_cnt)?)
+    assert v5 == .Err(.CountMismatch { scope: .EdifactGroup, index: 0u64, declared: 5u64, actual: 1u64 })
+
+    // 9. Wrong UNZ.0036 top-level count
+    let bad_unz_cnt: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNH+1+ORDERS:D:96A:UN'UNT+2+1'UNZ+4+REF1'"
+    let v6: Result<(), EdiError> = try validate_edifact(parse_edifact_str(bad_unz_cnt)?)
+    assert v6 == .Err(.CountMismatch { scope: .EdifactInterchange, index: 0u64, declared: 4u64, actual: 1u64 })
+
+    // 10. Mixed UNG..UNE group and bare UNH..UNT message under same UNB..UNZ
+    let mixed: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNG+ORDERS+S+R+260101:0000+G1+UN+D:96A'UNH+1+ORDERS:D:96A:UN'UNT+2+1'UNE+1+G1'UNH+2+ORDERS:D:96A:UN'UNT+2+2'UNZ+1+REF1'"
+    let v7: Result<(), EdiError> = try validate_edifact(parse_edifact_str(mixed)?)
+    assert v7 == .Err(.MixedEdifactGrouping)
+}
+
+// --- Fluent Builders & RFC 8259 JSON Bridge Tests ---
+
+test "builders: X12Builder & EdifactBuilder automatically compute all counts and validate cleanly" {
+    // Build X12 856 ASN (v5010) with composite + repeated elements
+    let hl_seg: X12Segment = X12Segment.new("HL")
+    hl_seg.push_value("1")
+    hl_seg.push_value("")
+    hl_seg.push_value("S")
+
+    let ref_seg: X12Segment = X12Segment.new("REF")
+    ref_seg.push_value("BM")
+    let reps: Vec<X12Composite> = Vec.new<X12Composite>()
+    let c1: Vec<str> = Vec.new<str>()
+    c1.push("BOL")
+    c1.push("1001")
+    reps.push(X12Composite.from_components(move c1))
+    let c2: Vec<str> = Vec.new<str>()
+    c2.push("BOL")
+    c2.push("1002")
+    reps.push(X12Composite.from_components(move c2))
+    ref_seg.push_element(X12Element.repeated(move reps))
+
+    let bsn_vals: Vec<str> = Vec.new<str>()
+    bsn_vals.push("00")
+    bsn_vals.push("ASN-900")
+    bsn_vals.push("20260401")
+    bsn_vals.push("1200")
+
+    let tx: X12Transaction = X12TransactionBuilder.new("856", "0001")
+        .segment("BSN", bsn_vals)
+        .add_segment(move hl_seg)
+        .add_segment(move ref_seg)
+        .build()
+
+    let grp: X12FunctionalGroup = X12GroupBuilder.new(X12GroupHeader {
+        functional_id: "SH",
+        app_sender: "SHIPPER",
+        app_receiver: "RETAIL",
+        date_ccyymmdd: "20260401",
+        time_hhmm: "1200",
+        control_number: "50",
+        version_release: "005010",
+    })
+        .add_transaction(move tx)
+        .build()
+
+    let x12_ic: X12Interchange = X12Builder.new(X12InterchangeHeader {
+        sender_id: "SHIPPER",
+        receiver_id: "RETAIL",
+        control_number: "55",
+        date_yymmdd: "260401",
+        time_hhmm: "1200",
+        version: "00501",
+    })
+        .ack_requested(true)
+        .add_group(move grp)
+        .build()
+
+    validate_x12(x12_ic)?
+    assert x12_ic.control_number() == "000000055"
+    assert x12_ic.groups[0u64].transactions[0u64].se.field_str(1u64) == .Some("5")
+    let x12_wire: str = format_x12(x12_ic)
+    assert parse_and_validate_x12(x12_wire)? == x12_ic
+
+    // Build UN/EDIFACT DESADV with special characters that MUST be escaped automatically
+    let ftx: EdifactSegment = EdifactSegment.new("FTX")
+    ftx.push_value("AAA")
+    ftx.push_value("")
+    ftx.push_value("")
+    ftx.push_value("BOX 1+2: FRAGILE'HANDLE?CAREFULLY")
+
+    let bgm_vals: Vec<str> = Vec.new<str>()
+    bgm_vals.push("351")
+    bgm_vals.push("DES-2026-01")
+    bgm_vals.push("9")
+
+    let msg: EdifactMessage = EdifactMessageBuilder.new(EdifactMessageHeader {
+        reference_number: "M001",
+        message_type: "DESADV",
+        version: "D",
+        release: "96A",
+        agency: "UN",
+    })
+        .segment("BGM", bgm_vals)
+        .add_segment(move ftx)
+        .build()
+
+    let edi_ic: EdifactInterchange = EdifactBuilder.new("SHIPPER-EAN", "BUYER-EAN", "CTRL-88")
+        .sender_qualifier("14")
+        .receiver_qualifier("14")
+        .prepared_at("260401", "1200")
+        .add_message(move msg)
+        .build()
+
+    validate_edifact(edi_ic)?
+    assert edi_ic.messages[0u64].unt.component(1u64, 1u64) == .Some("4")
+    let edi_wire: str = format_edifact(edi_ic)
+    assert edi_wire.contains("BOX 1?+2?: FRAGILE?'HANDLE??CAREFULLY'")
+    assert parse_and_validate_edifact(edi_wire)? == edi_ic
+}
+
+test "json bridge: x12_to_json, edifact_to_json, and edi_to_json decode cleanly via std.json.decode" {
+    // 1. X12 837P (tests simple, composite array, and repeated object elements in JSON!)
+    let x12_ic: X12Interchange = parse_and_validate_x12(SAMPLE_X12_837P_5010)?
+    let x12_json: str = x12_to_json(x12_ic)
+    let x12_val: std.json.Value = std.json.decode<std.json.Value>(x12_json)?
+    assert x12_val.is_object()
+    assert x12_val.get_view("format") is .Some(v) && v.as_str() == .Some("x12")
+    assert x12_val.get_view("version") is .Some(v) && v.as_str() == .Some("00501")
+    assert x12_val.get_view("control_number") is .Some(v) && v.as_str() == .Some("000001234")
+
+    // Verify edi_to_json auto-dispatches identically
+    assert edi_to_json_str(SAMPLE_X12_837P_5010)? == x12_json
+
+    // 2. UN/EDIFACT ORDERS (with escaped special characters in FTX)
+    let edi_ic: EdifactInterchange = parse_and_validate_edifact(SAMPLE_EDIFACT_ORDERS_UNA)?
+    let edi_json: str = edifact_to_json(edi_ic)
+    let edi_val: std.json.Value = std.json.decode<std.json.Value>(edi_json)?
+    assert edi_val.is_object()
+    assert edi_val.get_view("format") is .Some(v) && v.as_str() == .Some("edifact")
+    assert edi_val.get_view("has_una") is .Some(v) && v.as_bool() == .Some(true)
+    assert edi_val.get_view("syntax_id") is .Some(v) && v.as_str() == .Some("UNOC")
+    assert edi_val.get_view("control_reference") is .Some(v) && v.as_str() == .Some("00000000000778")
+    assert edi_to_json_str(SAMPLE_EDIFACT_ORDERS_UNA)? == edi_json
+
+    // 3. UN/EDIFACT grouped interchange JSON
+    let grp_json: str = edi_to_json_str(SAMPLE_EDIFACT_GROUPED)?
+    let grp_val: std.json.Value = std.json.decode<std.json.Value>(grp_json)?
+    assert grp_val.is_object()
+    assert grp_val.get_view("format") is .Some(v) && v.as_str() == .Some("edifact")
+
+    // 4. Unknown format fails edi_to_json cleanly
+    let bad_json: Result<str, EdiError> = try edi_to_json_str("NOT EDI AT ALL")
+    assert bad_json == .Err(.UnknownFormat { at: 0u64 })
+}
+
+test "edifact: collect_edifact_issues multi-error audit, error formatting, and invalid UTF-8 rejection" {
+    let multi_err: str = "UNB+UNOA:3+S+R+260101:0000+REF1'UNG+ORDERS+S+R+260101:0000+G1+UN+D:96A'UNH+1+ORDERS:D:96A:UN'BGM+220+1'UNT+99+88'UNE+7+G9'UNZ+5+REF9'"
+    let issues: Vec<ValidationIssue> = collect_edifact_issues(parse_edifact_str(multi_err)?)
+    // Expect 6 issues: UNZ count, UNZ ref, UNE count, UNE ref, UNT count, UNT ref
+    assert issues.len() == 6u64
+    for i in 0u64..issues.len() {
+        if issues.get_view(i) is .Some(iss) {
+            assert !iss.error.format().is_empty()
+            assert !iss.message.is_empty()
+        }
+    }
+
+    // Invalid UTF-8 bytes inside EDIFACT body fail with InvalidUtf8
+    let bad_utf8: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    bad_utf8.push_str("UNB+UNOC:3+S+R+260101:0000+1'UNH+1+ORDERS:D:96A:UN'FTX+AAA+++")
+    bad_utf8.push_byte(192u8)
+    bad_utf8.push_byte(175u8)
+    bad_utf8.push_str("'UNT+3+1'UNZ+1+1'")
+    let r_utf8: Result<EdifactInterchange, EdiError> = try parse_edifact(bad_utf8.view_of())
+    assert r_utf8 is .Err(.InvalidUtf8 { .. })
+}

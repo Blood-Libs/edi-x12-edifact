@@ -1,0 +1,268 @@
+/// RFC 8259 JSON serialization bridge for ASC X12 and UN/EDIFACT interchanges
+/// powered by `std.json.Writer`.
+namespace edi_x12_edifact
+
+// --- ASC X12 JSON Bridge ---
+
+priv fn write_x12_element_json(mut w: std.json.Writer, el: X12Element) {
+    if el.repetitions.len() > 1u64 {
+        w.begin_object()
+        w.key("repetitions")
+        w.begin_array()
+        for ri in 0u64..el.repetitions.len() {
+            if el.repetitions.get_view(ri) is .Some(rep) {
+                w.begin_array()
+                for ci in 0u64..rep.components.len() {
+                    if rep.components.get_view(ci) is .Some(c) {
+                        w.str(c)
+                    }
+                }
+                w.end_array()
+            }
+        }
+        w.end_array()
+        w.end_object()
+    } else if el.repetitions.get_view(0u64) is .Some(rep) {
+        if rep.components.len() > 1u64 {
+            w.begin_array()
+            for ci in 0u64..rep.components.len() {
+                if rep.components.get_view(ci) is .Some(c) {
+                    w.str(c)
+                }
+            }
+            w.end_array()
+        } else if rep.components.get_view(0u64) is .Some(c) {
+            w.str(c)
+        } else {
+            w.str("")
+        }
+    } else {
+        w.str("")
+    }
+}
+
+priv fn write_x12_segment_json(mut w: std.json.Writer, seg: X12Segment) {
+    w.begin_object()
+    w.field_str("id", seg.id)
+    w.key("elements")
+    w.begin_array()
+    for i in 0u64..seg.elements.len() {
+        if seg.elements.get_view(i) is .Some(el) {
+            write_x12_element_json(mut w, el)
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serialize an `X12Interchange` to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn x12_to_json(interchange: X12Interchange) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    let d: X12Delimiters = interchange.delimiters
+
+    w.begin_object()
+    w.field_str("format", "x12")
+    w.key("delimiters")
+    w.begin_object()
+    w.field_str("element", ascii_byte_to_str(d.element))
+    if d.repetition is .Some(rep) {
+        w.field_str("repetition", ascii_byte_to_str(rep))
+    } else {
+        w.field_null("repetition")
+    }
+    w.field_str("isa11", ascii_byte_to_str(d.isa11_byte))
+    w.field_str("component", ascii_byte_to_str(d.component))
+    w.field_str("segment", ascii_byte_to_str(d.segment))
+    w.end_object()
+
+    w.field_str("version", interchange.version())
+    w.field_str("control_number", interchange.control_number())
+
+    w.key("isa")
+    write_x12_segment_json(mut w, interchange.isa)
+
+    w.key("groups")
+    w.begin_array()
+    for gi in 0u64..interchange.groups.len() {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            w.begin_object()
+            w.field_str("functional_id", g.functional_id_code())
+            w.field_str("control_number", g.control_number())
+            w.field_str("version_release", g.version_release())
+            w.key("gs")
+            write_x12_segment_json(mut w, g.gs)
+            w.key("transactions")
+            w.begin_array()
+            for ti in 0u64..g.transactions.len() {
+                if g.transactions.get_view(ti) is .Some(tx) {
+                    w.begin_object()
+                    w.field_str("transaction_set_id", tx.transaction_set_id())
+                    w.field_str("control_number", tx.control_number())
+                    if tx.implementation_reference() is .Some(ir) {
+                        w.field_str("implementation_reference", ir)
+                    } else {
+                        w.field_null("implementation_reference")
+                    }
+                    w.field_u64("segment_count", tx.segment_count())
+                    w.key("st")
+                    write_x12_segment_json(mut w, tx.st)
+                    w.key("segments")
+                    w.begin_array()
+                    for si in 0u64..tx.segments.len() {
+                        if tx.segments.get_view(si) is .Some(seg) {
+                            write_x12_segment_json(mut w, seg)
+                        }
+                    }
+                    w.end_array()
+                    w.key("se")
+                    write_x12_segment_json(mut w, tx.se)
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            w.key("ge")
+            write_x12_segment_json(mut w, g.ge)
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    w.key("iea")
+    write_x12_segment_json(mut w, interchange.iea)
+    w.end_object()
+    w.finish()
+}
+
+// --- UN/EDIFACT JSON Bridge ---
+
+priv fn write_edifact_element_json(mut w: std.json.Writer, el: EdifactDataElement) {
+    if el.components.len() > 1u64 {
+        w.begin_array()
+        for ci in 0u64..el.components.len() {
+            if el.components.get_view(ci) is .Some(c) {
+                w.str(c)
+            }
+        }
+        w.end_array()
+    } else if el.components.get_view(0u64) is .Some(c) {
+        w.str(c)
+    } else {
+        w.str("")
+    }
+}
+
+priv fn write_edifact_segment_json(mut w: std.json.Writer, seg: EdifactSegment) {
+    w.begin_object()
+    w.field_str("tag", seg.tag)
+    w.key("elements")
+    w.begin_array()
+    for i in 0u64..seg.elements.len() {
+        if seg.elements.get_view(i) is .Some(el) {
+            write_edifact_element_json(mut w, el)
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_edifact_message_json(mut w: std.json.Writer, msg: EdifactMessage) {
+    w.begin_object()
+    w.field_str("message_type", msg.message_type())
+    w.field_str("reference_number", msg.reference_number())
+    w.field_u64("segment_count", msg.segment_count())
+    w.key("unh")
+    write_edifact_segment_json(mut w, msg.unh)
+    w.key("segments")
+    w.begin_array()
+    for si in 0u64..msg.segments.len() {
+        if msg.segments.get_view(si) is .Some(seg) {
+            write_edifact_segment_json(mut w, seg)
+        }
+    }
+    w.end_array()
+    w.key("unt")
+    write_edifact_segment_json(mut w, msg.unt)
+    w.end_object()
+}
+
+/// Serialize an `EdifactInterchange` to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn edifact_to_json(interchange: EdifactInterchange) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    let d: EdifactDelimiters = interchange.delimiters
+
+    w.begin_object()
+    w.field_str("format", "edifact")
+    w.field_bool("has_una", interchange.has_una)
+    w.key("delimiters")
+    w.begin_object()
+    w.field_str("component", ascii_byte_to_str(d.component))
+    w.field_str("element", ascii_byte_to_str(d.element))
+    w.field_str("decimal", ascii_byte_to_str(d.decimal))
+    w.field_str("release", ascii_byte_to_str(d.release))
+    w.field_str("reserved", ascii_byte_to_str(d.reserved))
+    w.field_str("segment", ascii_byte_to_str(d.segment))
+    w.end_object()
+
+    w.field_str("syntax_id", interchange.syntax_id())
+    w.field_str("syntax_version", interchange.syntax_version())
+    w.field_str("control_reference", interchange.control_reference())
+
+    w.key("unb")
+    write_edifact_segment_json(mut w, interchange.unb)
+
+    w.key("groups")
+    w.begin_array()
+    for gi in 0u64..interchange.groups.len() {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            w.begin_object()
+            w.field_str("group_id", g.group_id())
+            w.field_str("reference_number", g.reference_number())
+            w.key("ung")
+            write_edifact_segment_json(mut w, g.ung)
+            w.key("messages")
+            w.begin_array()
+            for mi in 0u64..g.messages.len() {
+                if g.messages.get_view(mi) is .Some(msg) {
+                    write_edifact_message_json(mut w, msg)
+                }
+            }
+            w.end_array()
+            w.key("une")
+            write_edifact_segment_json(mut w, g.une)
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    w.key("messages")
+    w.begin_array()
+    for mi in 0u64..interchange.messages.len() {
+        if interchange.messages.get_view(mi) is .Some(msg) {
+            write_edifact_message_json(mut w, msg)
+        }
+    }
+    w.end_array()
+
+    w.key("unz")
+    write_edifact_segment_json(mut w, interchange.unz)
+    w.end_object()
+    w.finish()
+}
+
+/// Auto-detect (`X12` vs `Edifact`), parse, and serialize raw EDI bytes to RFC 8259 JSON.
+pub fn edi_to_json(bytes: [u8]) -> str fails { EdiError } {
+    let off: u64 = skip_leading_ignorable(bytes)
+    if off >= bytes.len() {
+        fail .Empty
+    }
+    match detect_edi_format(bytes) {
+        .X12 => x12_to_json(parse_x12(bytes)?),
+        .Edifact => edifact_to_json(parse_edifact(bytes)?),
+        .Unknown => fail .UnknownFormat { at: off },
+    }
+}
+
+/// Auto-detect (`X12` vs `Edifact`), parse, and serialize an EDI UTF-8 `str` to RFC 8259 JSON.
+pub fn edi_to_json_str(input: str) -> str fails { EdiError } {
+    edi_to_json(input)?
+}

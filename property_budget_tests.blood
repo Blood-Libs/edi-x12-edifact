@@ -1,0 +1,384 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `detect_edi_format`,
+/// `peek_x12_delimiters`, and `peek_edifact_una` (happy + error paths),
+/// plus `std.Tape` property tests (lossless X12 & EDIFACT builder/format/parse/validate/JSON round-trips)
+/// and trap-free arbitrary `[u8]` fuzzing across both parsers.
+namespace edi_x12_edifact
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_detect_and_peek_happy() -> bool fails { EdiError } {
+    let x12_4010: str = "ISA*00*          *00*          *ZZ*ACMEBUYER      *ZZ*GLOBALSUPPLIER *260115*1430*U*00401*000000905*0*P*:~GS*PO*A*B*20260115*1430*1*X*004010~"
+    let x12_5010: str = "ISA*00*          *00*          *ZZ*SUBMITTERID    *ZZ*PAYERID        *260201*0915*^*00501*000001234*1*P*:~GS*HC*A*B*20260201*0915*1*X*005010X222A1~"
+    let x12_pipe: str = "ISA|00|          |00|          |01|123456789      |01|987654321      |260310|0800|U|00401|000000777|0|T|>\n"
+    let edi_una: str = "UNA:+.? 'UNB+UNOC:3+S+R+260101:1200+1'"
+    let edi_custom: str = "UNA;=,! ~UNB=UNOC;4=S=R=20260101;1200=1~"
+    let edi_no_una: str = "UNB+UNOA:3+S+R+260101:1200+1'"
+
+    let f1: EdiFormat = detect_edi_format(x12_4010)
+    let f2: EdiFormat = detect_edi_format(x12_5010)
+    let f3: EdiFormat = detect_edi_format(x12_pipe)
+    let f4: EdiFormat = detect_edi_format(edi_una)
+    let f5: EdiFormat = detect_edi_format(edi_custom)
+    let f6: EdiFormat = detect_edi_format(edi_no_una)
+    let f7: EdiFormat = detect_edi_format("plain text")
+
+    let d1: X12Delimiters = peek_x12_delimiters(x12_4010)?
+    let d2: X12Delimiters = peek_x12_delimiters(x12_5010)?
+    let d3: X12Delimiters = peek_x12_delimiters(x12_pipe)?
+
+    let u1: EdifactUnaPeek = peek_edifact_una(edi_una)?
+    let u2: EdifactUnaPeek = peek_edifact_una(edi_custom)?
+    let u3: EdifactUnaPeek = peek_edifact_una(edi_no_una)?
+
+    f1 == .X12
+        && f2 == .X12
+        && f3 == .X12
+        && f4 == .Edifact
+        && f5 == .Edifact
+        && f6 == .Edifact
+        && f7 == .Unknown
+        && d1.element == 42u8 && d1.repetition == .None && d1.component == 58u8 && d1.segment == 126u8
+        && d2.repetition == .Some(94u8)
+        && d3.element == 124u8 && d3.component == 62u8 && d3.segment == 10u8
+        && u1.has_una && u1.delimiters == EdifactDelimiters.default()
+        && u2.has_una && u2.delimiters.release == 33u8 && u2.delimiters.segment == 126u8
+        && !u3.has_una && u3.delimiters == EdifactDelimiters.default()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_detect_and_peek_error_paths() -> bool {
+    let e1: Result<X12Delimiters, EdiError> = try peek_x12_delimiters("")
+    let e2: Result<X12Delimiters, EdiError> = try peek_x12_delimiters("ISA*00*SHORT")
+    let e3: Result<X12Delimiters, EdiError> = try peek_x12_delimiters("NOT_ISA")
+    let e4: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una("")
+    let e5: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una("UNA:+.?")
+    let e6: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una("UNA:+x? '")
+    let e7: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una("HELLO")
+
+    e1 == .Err(.Empty)
+        && e2.is_err()
+        && e3.is_err()
+        && e4 == .Err(.Empty)
+        && e5 == .Err(.TruncatedUna { expected: 9u64, found: 7u64 })
+        && e6 == .Err(.InvalidUna { at: 3u64 })
+        && e7.is_err()
+}
+
+test "budget: detect_edi_format, peek_x12_delimiters, and peek_edifact_una allocate 0 heap bytes" {
+    assert zero_alloc_detect_and_peek_happy()?
+    assert zero_alloc_detect_and_peek_error_paths()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_from_alpha(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "A"
+}
+
+priv fn draw_digits(mut t: std.Tape, len: u64) -> str {
+    let digits: [u8] = "0123456789"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        out.push_byte(digits[t.pick(10u64)])
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+// --- Property Tests ---
+
+test "property: ASC X12 builder -> format -> parse -> validate -> JSON roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let id_alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let val_alpha: [u8] = "ABCXYZ0123456789 .-/U"
+
+    for _ in 0u64..16u64 {
+        let mode: u64 = t.pick(3u64)
+        let is_5010: bool = mode == 0u64
+        let delims: X12Delimiters = if mode == 0u64 {
+            X12Delimiters.default_5010()
+        } else if mode == 1u64 {
+            X12Delimiters.default_4010()
+        } else {
+            X12Delimiters {
+                element: 124u8, // '|'
+                repetition: .Some(94u8), // '^'
+                isa11_byte: 94u8,
+                component: 62u8, // '>'
+                segment: 10u8, // '\n'
+            }
+        }
+        let ver: str = if mode == 1u64 { "00401" } else { "00501" }
+        let ctrl9: str = draw_digits(mut t, 9u64)
+        let sender: str = draw_from_alpha(mut t, id_alpha, 3u64, 8u64)
+        let receiver: str = draw_from_alpha(mut t, id_alpha, 3u64, 8u64)
+
+        let b: X12Builder = X12Builder.new(X12InterchangeHeader {
+            sender_id: sender.clone(),
+            receiver_id: receiver.clone(),
+            control_number: ctrl9,
+            date_yymmdd: "260512",
+            time_hhmm: "1545",
+            version: ver,
+        })
+            .delimiters(delims)
+
+        let grp_cnt: u64 = 1u64 + t.pick(2u64)
+        for gi in 0u64..grp_cnt {
+            let gb: X12GroupBuilder = X12GroupBuilder.new(X12GroupHeader {
+                functional_id: if gi == 0u64 { "PO" } else { "HC" },
+                app_sender: sender.clone(),
+                app_receiver: receiver.clone(),
+                control_number: u64_to_decimal_str(gi + 1u64),
+                version_release: if mode == 1u64 { "004010" } else { "005010" },
+            })
+            let tx_cnt: u64 = 1u64 + t.pick(3u64)
+            for ti in 0u64..tx_cnt {
+                let tb: X12TransactionBuilder = X12TransactionBuilder.new(
+                    if gi == 0u64 { "850" } else { "837" },
+                    pad_left_zeros(u64_to_decimal_str(ti + 1u64), 4u64),
+                )
+                let seg_cnt: u64 = 1u64 + t.pick(4u64)
+                for _ in 0u64..seg_cnt {
+                    // Use non-envelope segment tags
+                    let tag: str = match t.pick(4u64) {
+                        0u64 => "BEG",
+                        1u64 => "REF",
+                        2u64 => "PO1",
+                        _ => "SV1",
+                    }
+                    let seg: X12Segment = X12Segment.new(tag)
+                    let el_cnt: u64 = 1u64 + t.pick(4u64)
+                    for _ in 0u64..el_cnt {
+                        let el_kind: u64 = t.pick(3u64)
+                        if el_kind == 0u64 {
+                            seg.push_value(draw_from_alpha(mut t, val_alpha, 0u64, 10u64))
+                        } else if el_kind == 1u64 {
+                            let comps: Vec<str> = Vec.new<str>()
+                            let cc: u64 = 2u64 + t.pick(2u64)
+                            for _ in 0u64..cc {
+                                comps.push(draw_from_alpha(mut t, val_alpha, 0u64, 6u64))
+                            }
+                            seg.push_element(X12Element.composite(move comps))
+                        } else if is_5010 || mode == 2u64 {
+                            let reps: Vec<X12Composite> = Vec.new<X12Composite>()
+                            let rc: u64 = 2u64 + t.pick(2u64)
+                            for _ in 0u64..rc {
+                                let comps: Vec<str> = Vec.new<str>()
+                                let cc: u64 = 1u64 + t.pick(2u64)
+                                for _ in 0u64..cc {
+                                    comps.push(draw_from_alpha(mut t, val_alpha, 1u64, 5u64))
+                                }
+                                reps.push(X12Composite.from_components(move comps))
+                            }
+                            seg.push_element(X12Element.repeated(move reps))
+                        } else {
+                            seg.push_value(draw_from_alpha(mut t, val_alpha, 1u64, 8u64))
+                        }
+                    }
+                    tb.push_segment(move seg)
+                }
+                gb.push_transaction(tb.build())
+            }
+            b.push_group(gb.build())
+        }
+
+        let ic: X12Interchange = b.build()
+        validate_x12(ic)?
+
+        let le: X12LineEnding = match t.pick(3u64) {
+            0u64 => .None,
+            1u64 => .Lf,
+            _ => .CrLf,
+        }
+        let wire: str = format_x12_with(ic, X12FormatOptions { line_ending: le })
+        assert detect_edi_format_str(wire) == .X12
+        let reparsed: X12Interchange = parse_and_validate_x12(wire)?
+        assert reparsed == ic
+        assert format_x12(reparsed) == format_x12(ic)
+
+        // Generated 997 ACK always validates and round-trips
+        let ack: X12Interchange = build_x12_997(reparsed, X12AckOptions { interchange_control_number: "000000888" })?
+        validate_x12(ack)?
+        assert parse_and_validate_x12(format_x12(ack))? == ack
+
+        // JSON output always parses cleanly via std.json.decode
+        let j: str = x12_to_json(reparsed)
+        assert std.json.decode<std.json.Value>(j)?.is_object()
+    }
+}
+
+test "property: UN/EDIFACT lossless roundtrip with adversarial escape characters (:, +, ', ?)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Adversarial alphabet packed with ISO 9735 default & custom delimiters and release chars!
+    let adv_alpha: [u8] = "ABC012 :+'?;=!~*"
+    let safe_id_alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+
+    for _ in 0u64..16u64 {
+        let mode: u64 = t.pick(3u64)
+        let delims: EdifactDelimiters = if mode == 0u64 {
+            EdifactDelimiters.default()
+        } else if mode == 1u64 {
+            EdifactDelimiters {
+                component: 59u8, // ';'
+                element: 61u8, // '='
+                decimal: 44u8, // ','
+                release: 33u8, // '!'
+                reserved: 32u8, // ' '
+                segment: 126u8, // '~'
+            }
+        } else {
+            EdifactDelimiters.default_v4()
+        }
+        let emit_una: bool = mode != 0u64 || t.pick(2u64) == 1u64
+        let use_groups: bool = t.pick(2u64) == 1u64
+
+        let ctrl_ref: str = draw_from_alpha(mut t, safe_id_alpha, 2u64, 8u64)
+        let eb: EdifactBuilder = EdifactBuilder.new("SENDER1", "RECEIVER1", ctrl_ref)
+            .delimiters(delims)
+            .with_una(emit_una)
+
+        if use_groups {
+            let g_cnt: u64 = 1u64 + t.pick(2u64)
+            for gi in 0u64..g_cnt {
+                let gb: EdifactGroupBuilder = EdifactGroupBuilder.new(EdifactGroupHeader {
+                    group_id: "ORDERS",
+                    app_sender: "S1",
+                    app_receiver: "R1",
+                    group_ref: "G${gi + 1u64}",
+                })
+                let m_cnt: u64 = 1u64 + t.pick(2u64)
+                for mi in 0u64..m_cnt {
+                    let mb: EdifactMessageBuilder = EdifactMessageBuilder.new(EdifactMessageHeader {
+                        reference_number: "M${gi}_${mi}",
+                        message_type: "ORDERS",
+                    })
+                    let seg_cnt: u64 = 1u64 + t.pick(4u64)
+                    for _ in 0u64..seg_cnt {
+                        let seg: EdifactSegment = EdifactSegment.new(if t.pick(2u64) == 0u64 { "FTX" } else { "BGM" })
+                        let el_cnt: u64 = 1u64 + t.pick(4u64)
+                        for _ in 0u64..el_cnt {
+                            let cc: u64 = 1u64 + t.pick(3u64)
+                            let comps: Vec<str> = Vec.with_capacity<str>(cc)
+                            for _ in 0u64..cc {
+                                comps.push(draw_from_alpha(mut t, adv_alpha, 0u64, 12u64))
+                            }
+                            seg.push_composite(move comps)
+                        }
+                        mb.push_segment(move seg)
+                    }
+                    gb.push_message(mb.build())
+                }
+                eb.push_group(gb.build())
+            }
+        } else {
+            let m_cnt: u64 = 1u64 + t.pick(3u64)
+            for mi in 0u64..m_cnt {
+                let mb: EdifactMessageBuilder = EdifactMessageBuilder.new(EdifactMessageHeader {
+                    reference_number: "MSG${mi + 1u64}",
+                    message_type: if mi == 0u64 { "ORDERS" } else { "INVOIC" },
+                })
+                let seg_cnt: u64 = 1u64 + t.pick(4u64)
+                for _ in 0u64..seg_cnt {
+                    let seg: EdifactSegment = EdifactSegment.new(if t.pick(2u64) == 0u64 { "FTX" } else { "LIN" })
+                    let el_cnt: u64 = 1u64 + t.pick(4u64)
+                    for _ in 0u64..el_cnt {
+                        let cc: u64 = 1u64 + t.pick(3u64)
+                        let comps: Vec<str> = Vec.with_capacity<str>(cc)
+                        for _ in 0u64..cc {
+                            comps.push(draw_from_alpha(mut t, adv_alpha, 0u64, 12u64))
+                        }
+                        seg.push_composite(move comps)
+                    }
+                    mb.push_segment(move seg)
+                }
+                eb.push_message(mb.build())
+            }
+        }
+
+        let ic: EdifactInterchange = eb.build()
+        validate_edifact(ic)?
+
+        let le: EdifactLineEnding = match t.pick(3u64) {
+            0u64 => .None,
+            1u64 => .Lf,
+            _ => .CrLf,
+        }
+        let wire: str = format_edifact_with(ic, EdifactFormatOptions { emit_una: .None, line_ending: le })
+        assert detect_edi_format_str(wire) == .Edifact
+        let reparsed: EdifactInterchange = parse_and_validate_edifact(wire)?
+        assert reparsed == ic
+        assert format_edifact(reparsed) == format_edifact(ic)
+
+        // JSON output always parses cleanly via std.json.decode
+        let j: str = edifact_to_json(reparsed)
+        assert std.json.decode<std.json.Value>(j)?.is_object()
+    }
+}
+
+test "fuzz: arbitrary bytes never trap in detect, peek, X12 parser, EDIFACT parser, or JSON bridge" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let checked: u64 = 0u64
+    for _ in 0u64..48u64 {
+        let mode: u64 = t.pick(4u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        if mode == 0u64 {
+            // Completely arbitrary bytes
+            let raw: Vec<u8> = draw_raw_bytes(mut t, 140u64)
+            buf.push_bytes(raw.view_of())
+        } else if mode == 1u64 {
+            // Valid X12 5010 ISA prefix + arbitrary fuzzed suffix
+            buf.push_str("ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *260101*1200*^*00501*000000001*0*P*:~")
+            let raw: Vec<u8> = draw_raw_bytes(mut t, 80u64)
+            buf.push_bytes(raw.view_of())
+        } else if mode == 2u64 {
+            // Valid EDIFACT UNA + UNB prefix + arbitrary fuzzed suffix
+            buf.push_str("UNA:+.? 'UNB+UNOC:3+S+R+260101:1200+1'")
+            let raw: Vec<u8> = draw_raw_bytes(mut t, 80u64)
+            buf.push_bytes(raw.view_of())
+        } else {
+            // Random prefix starting with ISA or UNA or UNB
+            let p: u64 = t.pick(3u64)
+            if p == 0u64 { buf.push_str("ISA") } else if p == 1u64 { buf.push_str("UNA") } else { buf.push_str("UNB") }
+            let raw: Vec<u8> = draw_raw_bytes(mut t, 120u64)
+            buf.push_bytes(raw.view_of())
+        }
+
+        let slice: [u8] = buf.view_of()
+        let fmt: EdiFormat = detect_edi_format(slice)
+        let x12_peek: Result<X12Delimiters, EdiError> = try peek_x12_delimiters(slice)
+        let una_peek: Result<EdifactUnaPeek, EdiError> = try peek_edifact_una(slice)
+
+        if (try parse_x12(slice)) is .Ok(x12_ic) {
+            assert fmt == .X12
+            assert x12_peek == .Ok(x12_ic.delimiters)
+            let _ = try validate_x12(x12_ic)
+            let j: str = x12_to_json(x12_ic)
+            assert std.json.decode<std.json.Value>(j)?.is_object()
+        }
+        if (try parse_edifact(slice)) is .Ok(edi_ic) {
+            assert fmt == .Edifact
+            assert una_peek.is_ok()
+            let _ = try validate_edifact(edi_ic)
+            let j: str = edifact_to_json(edi_ic)
+            assert std.json.decode<std.json.Value>(j)?.is_object()
+        }
+        let _ = try edi_to_json(slice)
+        checked += 1u64
+    }
+    assert checked == 48u64
+}

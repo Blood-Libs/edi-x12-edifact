@@ -1,0 +1,1254 @@
+/// ASC X12 (ANSI X12 EDI — 4010 / 5010) data model, parser, envelope & control-count validator,
+/// `997` Functional Acknowledgement generator, and canonical writer.
+namespace edi_x12_edifact
+
+/// A single repetition occurrence of an X12 data element, containing one or more composite sub-elements.
+/// Simple (non-composite) elements have a single entry in `components`.
+@derive(Eq, Show)
+pub struct X12Composite {
+    /// Component / sub-element values split on the component separator (`:` or `>`).
+    pub components: Vec<str>,
+}
+
+/// Construct a simple single-component `X12Composite`.
+pub fn X12Composite.simple(val: str) -> X12Composite {
+    let comps: Vec<str> = Vec.with_capacity<str>(1u64)
+    comps.push(val.clone())
+    X12Composite { components: comps }
+}
+
+/// Construct a multi-component `X12Composite` from `components`.
+pub fn X12Composite.from_components(move components: Vec<str>) -> X12Composite {
+    X12Composite { components }
+}
+
+/// An X12 data element supporting simple values, composite sub-elements (`:`),
+/// and repeating element occurrences (`^` in ASC X12 00402+/00501).
+@derive(Eq, Show)
+pub struct X12Element {
+    /// Repetition occurrences split on the repetition separator (`^` when active).
+    /// Non-repeating elements contain a single `X12Composite`.
+    pub repetitions: Vec<X12Composite>,
+}
+
+/// Construct a simple non-composite, non-repeating `X12Element`.
+pub fn X12Element.simple(val: str) -> X12Element {
+    let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
+    reps.push(X12Composite.simple(val))
+    X12Element { repetitions: reps }
+}
+
+/// Construct a single-occurrence composite `X12Element` (e.g. `HC:99213:25`).
+pub fn X12Element.composite(move components: Vec<str>) -> X12Element {
+    let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
+    reps.push(X12Composite { components })
+    X12Element { repetitions: reps }
+}
+
+/// Construct a repeating `X12Element` (e.g. `ABK:E119^ABF:I10`).
+pub fn X12Element.repeated(move repetitions: Vec<X12Composite>) -> X12Element {
+    X12Element { repetitions }
+}
+
+/// Borrow the primary value (first repetition, first component) of `el`, or `""` if empty.
+pub fn X12Element.value(el: X12Element) -> view str {
+    if el.repetitions.get_view(0u64) is .Some(rep) {
+        if rep.components.get_view(0u64) is .Some(comp) {
+            return comp
+        }
+    }
+    ""
+}
+
+/// Borrow the `comp_idx` (0-based) component of the first repetition occurrence.
+pub fn X12Element.component(el: X12Element, comp_idx: u64) -> Option<view str> {
+    if el.repetitions.get_view(0u64) is .Some(rep) {
+        return rep.components.get_view(comp_idx)
+    }
+    .None
+}
+
+/// Borrow the `comp_idx` (0-based) component of the `rep_idx` (0-based) repetition occurrence.
+pub fn X12Element.repetition_component(el: X12Element, rep_idx: u64, comp_idx: u64) -> Option<view str> {
+    if el.repetitions.get_view(rep_idx) is .Some(rep) {
+        return rep.components.get_view(comp_idx)
+    }
+    .None
+}
+
+/// Return `true` when `el` has more than one repetition occurrence.
+pub fn X12Element.is_repeated(el: X12Element) -> bool {
+    el.repetitions.len() > 1u64
+}
+
+/// Return `true` when any repetition in `el` contains more than one composite sub-element.
+pub fn X12Element.is_composite(el: X12Element) -> bool {
+    for i in 0u64..el.repetitions.len() {
+        if el.repetitions.get_view(i) is .Some(rep) {
+            if rep.components.len() > 1u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Write `el` into `out` using `delims`.
+priv fn write_x12_element(mut out: std.bytes.Bytes, el: X12Element, delims: X12Delimiters) {
+    let rep_byte: u8 = match delims.repetition {
+        .Some(r) => r,
+        .None => delims.isa11_byte,
+    }
+    for ri in 0u64..el.repetitions.len() {
+        if ri > 0u64 {
+            out.push_byte(rep_byte)
+        }
+        if el.repetitions.get_view(ri) is .Some(rep) {
+            for ci in 0u64..rep.components.len() {
+                if ci > 0u64 {
+                    out.push_byte(delims.component)
+                }
+                if rep.components.get_view(ci) is .Some(c) {
+                    out.push_str(c)
+                }
+            }
+        }
+    }
+}
+
+/// Format an `X12Element` using `delims`.
+pub fn X12Element.format(el: X12Element, delims: X12Delimiters) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_x12_element(mut out, el, delims)
+    out.to_str() ?? ""
+}
+
+/// An ASC X12 segment (`ID*elem1*elem2~`).
+@derive(Eq, Show)
+pub struct X12Segment {
+    /// 2- or 3-character uppercase alphanumeric segment identifier (e.g. `"ISA"`, `"GS"`, `"ST"`, `"BEG"`, `"PO1"`, `"SE"`, `"GE"`, `"IEA"`).
+    pub id: str,
+    /// Ordered data elements (`elements[0]` is 1-based position 01, e.g. `ST01`, `BEG01`).
+    pub elements: Vec<X12Element>,
+}
+
+/// Construct an empty `X12Segment` with identifier `id`.
+pub fn X12Segment.new(id: str) -> X12Segment {
+    X12Segment { id: id.clone(), elements: Vec.new<X12Element>() }
+}
+
+/// Construct an `X12Segment` with simple string elements from `values`.
+pub fn X12Segment.from_values(id: str, values: Vec<str>) -> X12Segment {
+    let elems: Vec<X12Element> = Vec.with_capacity<X12Element>(values.len())
+    for i in 0u64..values.len() {
+        if values.get_view(i) is .Some(v) {
+            elems.push(X12Element.simple(v.to_owned()))
+        }
+    }
+    X12Segment { id: id.clone(), elements: elems }
+}
+
+/// Append a simple string element to `seg` in place.
+pub fn X12Segment.push_value(mut seg: X12Segment, val: str) {
+    seg.elements.push(X12Element.simple(val))
+}
+
+/// Append a structured `X12Element` to `seg` in place.
+pub fn X12Segment.push_element(mut seg: X12Segment, move el: X12Element) {
+    seg.elements.push(move el)
+}
+
+/// Borrow the 1-based element at `pos` (e.g. `pos = 1` for `ST01`, `pos = 13` for `ISA13`).
+pub fn X12Segment.element(seg: X12Segment, pos: u64) -> Option<view X12Element> {
+    if pos == 0u64 {
+        return .None
+    }
+    seg.elements.get_view(pos - 1u64)
+}
+
+/// Borrow the primary string value of 1-based element `pos` (e.g. `seg.field_str(2)` for `ST02`).
+pub fn X12Segment.field_str(seg: X12Segment, pos: u64) -> Option<view str> {
+    if seg.element(pos) is .Some(el) {
+        return .Some(el.value())
+    }
+    .None
+}
+
+/// Borrow the 1-based sub-element `comp_pos` of 1-based element `pos` (e.g. `sv1.component_str(1, 2)` for `SV101-02`).
+pub fn X12Segment.component_str(seg: X12Segment, pos: u64, comp_pos: u64) -> Option<view str> {
+    if comp_pos == 0u64 {
+        return .None
+    }
+    if seg.element(pos) is .Some(el) {
+        return el.component(comp_pos - 1u64)
+    }
+    .None
+}
+
+/// An ASC X12 Transaction Set (`ST..SE`), e.g. `850` (PO), `810` (Invoice), `856` (ASN), `837` (Claim), `835` (Remittance), `997`/`999` (Ack).
+@derive(Eq, Show)
+pub struct X12Transaction {
+    /// `ST` Transaction Set Header segment.
+    pub st: X12Segment,
+    /// Body segments strictly between `ST` and `SE`.
+    pub segments: Vec<X12Segment>,
+    /// `SE` Transaction Set Trailer segment.
+    pub se: X12Segment,
+}
+
+/// Transaction Set Identifier Code (`ST01`, e.g. `"850"`, `"810"`, `"856"`, `"837"`, `"835"`, `"997"`).
+pub fn X12Transaction.transaction_set_id(tx: X12Transaction) -> view str {
+    tx.st.field_str(1u64) ?? ""
+}
+
+/// Transaction Set Control Number (`ST02`).
+pub fn X12Transaction.control_number(tx: X12Transaction) -> view str {
+    tx.st.field_str(2u64) ?? ""
+}
+
+/// Optional Implementation Convention Reference (`ST03`, used in ASC X12 5010 such as `"005010X222A1"`).
+pub fn X12Transaction.implementation_reference(tx: X12Transaction) -> Option<view str> {
+    if tx.st.field_str(3u64) is .Some(s) {
+        if !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Actual total segment count in this transaction set (including `ST` and `SE`).
+pub fn X12Transaction.segment_count(tx: X12Transaction) -> u64 {
+    tx.segments.len() + 2u64
+}
+
+/// Return clones of all body segments in `tx` matching segment identifier `id`.
+pub fn X12Transaction.find_segments(tx: X12Transaction, id: str) -> Vec<X12Segment> {
+    let found: Vec<X12Segment> = Vec.new<X12Segment>()
+    for i in 0u64..tx.segments.len() {
+        if tx.segments.get_view(i) is .Some(seg) {
+            if seg.id == id {
+                found.push(seg.to_owned())
+            }
+        }
+    }
+    found
+}
+
+/// An ASC X12 Functional Group (`GS..GE`).
+@derive(Eq, Show)
+pub struct X12FunctionalGroup {
+    /// `GS` Functional Group Header segment.
+    pub gs: X12Segment,
+    /// Transaction sets (`ST..SE`) contained within this functional group.
+    pub transactions: Vec<X12Transaction>,
+    /// `GE` Functional Group Trailer segment.
+    pub ge: X12Segment,
+}
+
+/// Functional Identifier Code (`GS01`, e.g. `"PO"`, `"IN"`, `"SH"`, `"HC"`, `"HP"`, `"FA"`).
+pub fn X12FunctionalGroup.functional_id_code(g: X12FunctionalGroup) -> view str {
+    g.gs.field_str(1u64) ?? ""
+}
+
+/// Group Control Number (`GS06`).
+pub fn X12FunctionalGroup.control_number(g: X12FunctionalGroup) -> view str {
+    g.gs.field_str(6u64) ?? ""
+}
+
+/// Version / Release / Industry Identifier Code (`GS08`, e.g. `"004010"`, `"005010X222A1"`).
+pub fn X12FunctionalGroup.version_release(g: X12FunctionalGroup) -> view str {
+    g.gs.field_str(8u64) ?? ""
+}
+
+/// A complete ASC X12 Interchange (`ISA..IEA`).
+@derive(Eq, Show)
+pub struct X12Interchange {
+    /// Delimiters extracted from the fixed 106-byte `ISA` header.
+    pub delimiters: X12Delimiters,
+    /// `ISA` Interchange Control Header segment (exactly 16 fixed-width elements).
+    pub isa: X12Segment,
+    /// Functional groups (`GS..GE`) contained within this interchange.
+    pub groups: Vec<X12FunctionalGroup>,
+    /// `IEA` Interchange Control Trailer segment.
+    pub iea: X12Segment,
+}
+
+/// Interchange Sender ID (`ISA06`, 15 characters).
+pub fn X12Interchange.sender_id(ic: X12Interchange) -> view str {
+    ic.isa.field_str(6u64) ?? ""
+}
+
+/// Interchange Receiver ID (`ISA08`, 15 characters).
+pub fn X12Interchange.receiver_id(ic: X12Interchange) -> view str {
+    ic.isa.field_str(8u64) ?? ""
+}
+
+/// Interchange Control Version Number (`ISA12`, e.g. `"00401"`, `"00501"`).
+pub fn X12Interchange.version(ic: X12Interchange) -> view str {
+    ic.isa.field_str(12u64) ?? ""
+}
+
+/// Interchange Control Number (`ISA13`, 9 digits).
+pub fn X12Interchange.control_number(ic: X12Interchange) -> view str {
+    ic.isa.field_str(13u64) ?? ""
+}
+
+/// Look up the human-readable ASC X12 Transaction Set title for standard codes (`"850"`, `"810"`, `"856"`, `"837"`, `"835"`, `"997"`, `"999"`, etc.).
+pub fn x12_transaction_name(id: str) -> Option<str> {
+    if id == "850" { return .Some("Purchase Order") }
+    if id == "855" { return .Some("Purchase Order Acknowledgment") }
+    if id == "856" { return .Some("Ship Notice/Manifest (ASN)") }
+    if id == "810" { return .Some("Invoice") }
+    if id == "820" { return .Some("Payment Order/Remittance Advice") }
+    if id == "835" { return .Some("Health Care Claim Payment/Advice") }
+    if id == "837" { return .Some("Health Care Claim") }
+    if id == "997" { return .Some("Functional Acknowledgment") }
+    if id == "999" { return .Some("Implementation Acknowledgment") }
+    if id == "270" { return .Some("Eligibility, Coverage or Benefit Inquiry") }
+    if id == "271" { return .Some("Eligibility, Coverage or Benefit Information") }
+    if id == "276" { return .Some("Health Care Claim Status Request") }
+    if id == "277" { return .Some("Health Care Information Status Notification") }
+    if id == "204" { return .Some("Motor Carrier Load Tender") }
+    if id == "210" { return .Some("Motor Carrier Freight Details and Invoice") }
+    if id == "214" { return .Some("Transportation Carrier Shipment Status Message") }
+    if id == "940" { return .Some("Warehouse Shipping Order") }
+    if id == "945" { return .Some("Warehouse Shipping Advice") }
+    .None
+}
+
+// --- ASC X12 Parser ---
+
+priv fn is_valid_x12_segment_id(bytes: [u8], start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    if len < 2u64 || len > 3u64 {
+        return false
+    }
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if !is_ascii_upper(b) && !is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_x12_composite_slice(bytes: [u8], start: u64, end: u64, comp_sep: u8) -> X12Composite fails { EdiError } {
+    let comps: Vec<str> = Vec.new<str>()
+    let cur: u64 = start
+    for i in start..end {
+        if bytes[i] == comp_sep {
+            comps.push(slice_to_utf8_str(bytes, cur, i)?)
+            cur = i + 1u64
+        }
+    }
+    comps.push(slice_to_utf8_str(bytes, cur, end)?)
+    X12Composite { components: comps }
+}
+
+priv fn parse_x12_element_slice(bytes: [u8], start: u64, end: u64, delims: X12Delimiters) -> X12Element fails { EdiError } {
+    let reps: Vec<X12Composite> = Vec.new<X12Composite>()
+    match delims.repetition {
+        .Some(rep_sep) => {
+            let cur: u64 = start
+            for i in start..end {
+                if bytes[i] == rep_sep {
+                    reps.push(parse_x12_composite_slice(bytes, cur, i, delims.component)?)
+                    cur = i + 1u64
+                }
+            }
+            reps.push(parse_x12_composite_slice(bytes, cur, end, delims.component)?)
+        },
+        .None => {
+            reps.push(parse_x12_composite_slice(bytes, start, end, delims.component)?)
+        },
+    }
+    X12Element { repetitions: reps }
+}
+
+priv fn parse_x12_segment_slice(bytes: [u8], start: u64, end: u64, delims: X12Delimiters) -> X12Segment fails { EdiError } {
+    // Locate first element separator (or end of segment if zero elements).
+    let id_end: u64 = end
+    for i in start..end {
+        if bytes[i] == delims.element {
+            id_end = i
+            break
+        }
+    }
+    if !is_valid_x12_segment_id(bytes, start, id_end) {
+        fail .InvalidSegmentId { at: start }
+    }
+    let id: str = slice_to_utf8_str(bytes, start, id_end)?
+    let elements: Vec<X12Element> = Vec.new<X12Element>()
+    if id_end < end {
+        let cur: u64 = id_end + 1u64
+        for i in cur..end {
+            if bytes[i] == delims.element {
+                elements.push(parse_x12_element_slice(bytes, cur, i, delims)?)
+                cur = i + 1u64
+            }
+        }
+        elements.push(parse_x12_element_slice(bytes, cur, end, delims)?)
+    }
+    X12Segment { id, elements }
+}
+
+priv fn parse_x12_isa_segment(bytes: [u8], off: u64) -> X12Segment fails { EdiError } {
+    // ISA has exactly 16 fixed-width atomic elements; ISA11 and ISA16 are NOT split on delimiters.
+    let elements: Vec<X12Element> = Vec.with_capacity<X12Element>(16u64)
+    for i in 0u64..16u64 {
+        let f_start: u64 = off + ISA_SEP_OFFSETS[i] + 1u64
+        let f_end: u64 = f_start + ISA_FIELD_LENGTHS[i]
+        let text: str = slice_to_utf8_str(bytes, f_start, f_end)?
+        elements.push(X12Element.simple(text))
+    }
+    X12Segment { id: "ISA", elements }
+}
+
+priv fn skip_x12_inter_segment_breaks(bytes: [u8], start: u64, seg_term: u8) -> u64 {
+    let n: u64 = bytes.len()
+    let pos: u64 = start
+    if seg_term == 10u8 {
+        // '\n' is the segment terminator itself; only skip a lone '\r' before a tag.
+        while pos < n && bytes[pos] == 13u8 {
+            pos += 1u64
+        }
+        return pos
+    }
+    if seg_term == 13u8 {
+        // '\r' is the segment terminator; skip optional '\n' from CRLF pairs.
+        while pos < n && bytes[pos] == 10u8 {
+            pos += 1u64
+        }
+        return pos
+    }
+    while pos < n && (bytes[pos] == 13u8 || bytes[pos] == 10u8) {
+        pos += 1u64
+    }
+    pos
+}
+
+/// Parse one ASC X12 interchange starting at `start_off`, returning `(interchange, next_offset)`.
+priv fn parse_x12_one_at(bytes: [u8], start_off: u64) -> (X12Interchange, u64) fails { EdiError } {
+    let n: u64 = bytes.len()
+    let sub: [u8] = bytes[start_off..n]
+    let rel_off: u64 = skip_leading_ignorable(sub)
+    let off: u64 = start_off + rel_off
+    if off >= n {
+        fail .Empty
+    }
+    let delims: X12Delimiters = peek_x12_delimiters(bytes[off..n])?
+    let isa: X12Segment = parse_x12_isa_segment(bytes, off)?
+
+    let pos: u64 = off + X12_ISA_LEN
+    let groups: Vec<X12FunctionalGroup> = Vec.new<X12FunctionalGroup>()
+    let cur_gs: Option<X12Segment> = .None
+    let cur_txs: Vec<X12Transaction> = Vec.new<X12Transaction>()
+    let cur_st: Option<X12Segment> = .None
+    let cur_body: Vec<X12Segment> = Vec.new<X12Segment>()
+    let iea_opt: Option<X12Segment> = .None
+
+    while pos < n {
+        pos = skip_x12_inter_segment_breaks(bytes, pos, delims.segment)
+        if pos >= n {
+            break
+        }
+        // Locate segment terminator.
+        let seg_start: u64 = pos
+        let term_pos: u64 = n
+        for i in seg_start..n {
+            if bytes[i] == delims.segment {
+                term_pos = i
+                break
+            }
+        }
+        if term_pos == n {
+            fail .UnterminatedSegment { at: seg_start }
+        }
+        let seg_end: u64 = term_pos
+        if delims.segment == 10u8 && seg_end > seg_start && bytes[seg_end - 1u64] == 13u8 {
+            seg_end -= 1u64
+        }
+        pos = term_pos + 1u64
+
+        // Skip blank lines when '\n' is the segment terminator and trailing whitespace appears between segments.
+        if seg_end == seg_start {
+            continue
+        }
+
+        let seg: X12Segment = parse_x12_segment_slice(bytes, seg_start, seg_end, delims)?
+        if seg.id == "ISA" {
+            fail .UnexpectedSegment { at: seg_start }
+        } else if seg.id == "GS" {
+            if cur_gs.is_some() || cur_st.is_some() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_gs = .Some(move seg)
+        } else if seg.id == "ST" {
+            if cur_gs.is_none() || cur_st.is_some() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_st = .Some(move seg)
+        } else if seg.id == "SE" {
+            let taken_st: Option<X12Segment> = std.mem.replace(mut cur_st, .None)
+            let .Some(st) = taken_st else {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            let body: Vec<X12Segment> = std.mem.replace(mut cur_body, Vec.new<X12Segment>())
+            cur_txs.push(X12Transaction { st, segments: body, se: move seg })
+        } else if seg.id == "GE" {
+            if cur_st.is_some() {
+                fail .MissingEnvelopeSegment { scope: .X12Transaction, at: seg_start }
+            }
+            let taken_gs: Option<X12Segment> = std.mem.replace(mut cur_gs, .None)
+            let .Some(gs) = taken_gs else {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            let txs: Vec<X12Transaction> = std.mem.replace(mut cur_txs, Vec.new<X12Transaction>())
+            groups.push(X12FunctionalGroup { gs, transactions: txs, ge: move seg })
+        } else if seg.id == "IEA" {
+            if cur_st.is_some() {
+                fail .MissingEnvelopeSegment { scope: .X12Transaction, at: seg_start }
+            }
+            if cur_gs.is_some() {
+                fail .MissingEnvelopeSegment { scope: .X12Group, at: seg_start }
+            }
+            iea_opt = .Some(move seg)
+            break
+        } else {
+            if cur_st.is_none() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_body.push(move seg)
+        }
+    }
+
+    let .Some(iea) = iea_opt else {
+        if cur_st.is_some() {
+            fail .MissingEnvelopeSegment { scope: .X12Transaction, at: n }
+        }
+        if cur_gs.is_some() {
+            fail .MissingEnvelopeSegment { scope: .X12Group, at: n }
+        }
+        fail .MissingEnvelopeSegment { scope: .X12Interchange, at: n }
+    }
+
+    (X12Interchange { delimiters: delims, isa, groups, iea }, pos)
+}
+
+/// Parse a single ASC X12 interchange from raw bytes (`ISA`..`IEA`).
+/// Rejects trailing non-whitespace data after `IEA`; use `parse_x12_stream` for multi-interchange files.
+pub fn parse_x12(bytes: [u8]) -> X12Interchange fails { EdiError } {
+    let (ic, next_pos): (X12Interchange, u64) = parse_x12_one_at(bytes, 0u64)?
+    let n: u64 = bytes.len()
+    let tail: u64 = next_pos + skip_leading_ignorable(bytes[next_pos..n])
+    if tail < n {
+        fail .UnexpectedSegment { at: tail }
+    }
+    ic
+}
+
+/// Parse a single ASC X12 interchange from a UTF-8 `str`.
+pub fn parse_x12_str(input: str) -> X12Interchange fails { EdiError } {
+    parse_x12(input)?
+}
+
+/// Parse one or more concatenated ASC X12 interchanges from a single byte buffer.
+pub fn parse_x12_stream(bytes: [u8]) -> Vec<X12Interchange> fails { EdiError } {
+    let n: u64 = bytes.len()
+    let pos: u64 = skip_leading_ignorable(bytes)
+    if pos >= n {
+        fail .Empty
+    }
+    let out: Vec<X12Interchange> = Vec.new<X12Interchange>()
+    while pos < n {
+        let (ic, next_pos): (X12Interchange, u64) = parse_x12_one_at(bytes, pos)?
+        out.push(move ic)
+        pos = next_pos + skip_leading_ignorable(bytes[next_pos..n])
+    }
+    out
+}
+
+/// Parse an ASC X12 interchange and immediately validate all envelope, fixed-length,
+/// control-number, and control-count invariants.
+pub fn parse_and_validate_x12(bytes: [u8]) -> X12Interchange fails { EdiError } {
+    let ic: X12Interchange = parse_x12(bytes)?
+    validate_x12(ic)?
+    ic
+}
+
+// --- ASC X12 Structural & Control-Count Validator ---
+
+priv fn validate_isa_date(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 6u64 { return false }
+    let .Some(_) = parse_u64_ascii_slice(b, 0u64, 2u64) else { return false }
+    let .Some(mm) = parse_u64_ascii_slice(b, 2u64, 4u64) else { return false }
+    let .Some(dd) = parse_u64_ascii_slice(b, 4u64, 6u64) else { return false }
+    mm >= 1u64 && mm <= 12u64 && dd >= 1u64 && dd <= 31u64
+}
+
+priv fn validate_isa_time(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 4u64 { return false }
+    let .Some(hh) = parse_u64_ascii_slice(b, 0u64, 2u64) else { return false }
+    let .Some(mi) = parse_u64_ascii_slice(b, 2u64, 4u64) else { return false }
+    hh <= 23u64 && mi <= 59u64
+}
+
+priv fn push_issue(mut issues: Vec<ValidationIssue>, error: EdiError, message: str) {
+    issues.push(ValidationIssue { error, message: message.clone() })
+}
+
+/// Collect all structural, fixed-length `ISA`, control-number parity (`ISA13 == IEA02`,
+/// `GS06 == GE02`, `ST02 == SE02`), and control-count (`SE01`, `GE01`, `IEA01`) validation issues
+/// across `interchange`. An empty vector indicates a 100% valid ASC X12 interchange.
+pub fn collect_x12_issues(interchange: X12Interchange) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+
+    // 0. Delimiters sanity
+    if !validate_x12_delims(interchange.delimiters) {
+        let err: EdiError = .ConflictingDelimiters { at: 0u64 }
+        push_issue(mut issues, err, err.format())
+    }
+
+    // 1. ISA segment structure and fixed field lengths (ISA01..ISA16)
+    if interchange.isa.id != "ISA" {
+        let err: EdiError = .InvalidIsaHeader { at: 0u64 }
+        push_issue(mut issues, err, "expected ISA segment header, found '${interchange.isa.id}'")
+    }
+    if interchange.isa.elements.len() != 16u64 {
+        let err: EdiError = .InvalidIsaElementCount { expected: 16u64, found: interchange.isa.elements.len() }
+        push_issue(mut issues, err, err.format())
+    } else {
+        for i in 0u64..16u64 {
+            let field_num: u8 = (i + 1u64).to_u8()
+            let want_len: u64 = ISA_FIELD_LENGTHS[i]
+            let val: view str = interchange.isa.field_str(i + 1u64) ?? ""
+            if val.len() != want_len {
+                let err: EdiError = .InvalidIsaFieldLength { field: field_num, expected: want_len, found: val.len() }
+                push_issue(mut issues, err, err.format())
+            }
+        }
+        // Specific ISA value format checks
+        let isa09: view str = interchange.isa.field_str(9u64) ?? ""
+        if isa09.len() == 6u64 && !validate_isa_date(isa09) {
+            let err: EdiError = .InvalidIsaFieldValue { field: 9u8 }
+            push_issue(mut issues, err, "ISA09 date '${isa09}' is not a valid YYMMDD date")
+        }
+        let isa10: view str = interchange.isa.field_str(10u64) ?? ""
+        if isa10.len() == 4u64 && !validate_isa_time(isa10) {
+            let err: EdiError = .InvalidIsaFieldValue { field: 10u8 }
+            push_issue(mut issues, err, "ISA10 time '${isa10}' is not a valid HHMM time")
+        }
+        let isa11: view str = interchange.isa.field_str(11u64) ?? ""
+        if isa11.len() == 1u64 && isa11.byte(0u64) != interchange.delimiters.isa11_byte {
+            let err: EdiError = .InvalidIsaFieldValue { field: 11u8 }
+            push_issue(mut issues, err, "ISA11 byte does not match interchange delimiters.isa11_byte")
+        }
+        let isa12: view str = interchange.isa.field_str(12u64) ?? ""
+        if isa12.len() == 5u64 && parse_u64_strict(isa12).is_none() {
+            let err: EdiError = .InvalidIsaFieldValue { field: 12u8 }
+            push_issue(mut issues, err, "ISA12 control version '${isa12}' must be 5 ASCII digits")
+        }
+        let isa13: view str = interchange.isa.field_str(13u64) ?? ""
+        if isa13.len() == 9u64 && parse_u64_strict(isa13).is_none() {
+            let err: EdiError = .InvalidIsaFieldValue { field: 13u8 }
+            push_issue(mut issues, err, "ISA13 control number '${isa13}' must be 9 ASCII digits")
+        }
+        let isa14: view str = interchange.isa.field_str(14u64) ?? ""
+        if isa14.len() == 1u64 && isa14 != "0" && isa14 != "1" {
+            let err: EdiError = .InvalidIsaFieldValue { field: 14u8 }
+            push_issue(mut issues, err, "ISA14 acknowledgment requested '${isa14}' must be '0' or '1'")
+        }
+        let isa15: view str = interchange.isa.field_str(15u64) ?? ""
+        if isa15.len() == 1u64 && isa15 != "P" && isa15 != "T" && isa15 != "I" {
+            let err: EdiError = .InvalidIsaFieldValue { field: 15u8 }
+            push_issue(mut issues, err, "ISA15 usage indicator '${isa15}' must be 'P', 'T', or 'I'")
+        }
+        let isa16: view str = interchange.isa.field_str(16u64) ?? ""
+        if isa16.len() == 1u64 && isa16.byte(0u64) != interchange.delimiters.component {
+            let err: EdiError = .InvalidIsaFieldValue { field: 16u8 }
+            push_issue(mut issues, err, "ISA16 component separator does not match delimiters.component")
+        }
+    }
+
+    // 2. IEA segment: IEA01 == groups.len(), IEA02 == ISA13
+    if interchange.iea.id != "IEA" {
+        let err: EdiError = .MissingEnvelopeSegment { scope: .X12Interchange, at: 0u64 }
+        push_issue(mut issues, err, "expected IEA trailer segment, found '${interchange.iea.id}'")
+    } else {
+        let iea01_opt: Option<view str> = interchange.iea.field_str(1u64)
+        let iea02_opt: Option<view str> = interchange.iea.field_str(2u64)
+        match iea01_opt {
+            .Some(cnt_s) if !cnt_s.is_empty() => {
+                match parse_u64_strict(cnt_s) {
+                    .Some(declared) => {
+                        let actual: u64 = interchange.groups.len()
+                        if declared != actual {
+                            let err: EdiError = .CountMismatch {
+                                scope: .X12Interchange,
+                                index: 0u64,
+                                declared,
+                                actual,
+                            }
+                            push_issue(mut issues, err, "IEA01 declared ${declared} functional groups, actual ${actual}")
+                        }
+                    },
+                    .None => {
+                        let err: EdiError = .InvalidCountField { scope: .X12Interchange, index: 0u64 }
+                        push_issue(mut issues, err, "IEA01 group count '${cnt_s}' is not a valid unsigned integer")
+                    },
+                }
+            },
+            _ => {
+                let err: EdiError = .MissingRequiredElement { scope: .X12Interchange, position: 1u8 }
+                push_issue(mut issues, err, "IEA01 functional group count is missing")
+            },
+        }
+        match iea02_opt {
+            .Some(iea02) if !iea02.is_empty() => {
+                let isa13: view str = interchange.isa.field_str(13u64) ?? ""
+                if iea02 != isa13 {
+                    let err: EdiError = .ControlNumberMismatch { scope: .X12Interchange, index: 0u64 }
+                    push_issue(mut issues, err, "ISA13 ('${isa13}') != IEA02 ('${iea02}')")
+                }
+            },
+            _ => {
+                let err: EdiError = .MissingRequiredElement { scope: .X12Interchange, position: 2u8 }
+                push_issue(mut issues, err, "IEA02 interchange control number is missing")
+            },
+        }
+    }
+
+    // 3. Functional Groups (GS..GE) and Transaction Sets (ST..SE)
+    for gi in 0u64..interchange.groups.len() {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            if g.gs.id != "GS" {
+                let err: EdiError = .MissingEnvelopeSegment { scope: .X12Group, at: gi }
+                push_issue(mut issues, err, "group ${gi}: expected GS header, found '${g.gs.id}'")
+            }
+            if g.ge.id != "GE" {
+                let err: EdiError = .MissingEnvelopeSegment { scope: .X12Group, at: gi }
+                push_issue(mut issues, err, "group ${gi}: expected GE trailer, found '${g.ge.id}'")
+            }
+            let gs01: view str = g.gs.field_str(1u64) ?? ""
+            if gs01.is_empty() {
+                let err: EdiError = .MissingRequiredElement { scope: .X12Group, position: 1u8 }
+                push_issue(mut issues, err, "group ${gi}: GS01 functional ID code is missing")
+            }
+            let gs06: view str = g.gs.field_str(6u64) ?? ""
+            if gs06.is_empty() {
+                let err: EdiError = .MissingRequiredElement { scope: .X12Group, position: 6u8 }
+                push_issue(mut issues, err, "group ${gi}: GS06 group control number is missing")
+            }
+            let gs08: view str = g.gs.field_str(8u64) ?? ""
+            if gs08.is_empty() {
+                let err: EdiError = .MissingRequiredElement { scope: .X12Group, position: 8u8 }
+                push_issue(mut issues, err, "group ${gi}: GS08 version/release code is missing")
+            }
+
+            // GE01 == transactions.len()
+            match g.ge.field_str(1u64) {
+                .Some(ge01) if !ge01.is_empty() => {
+                    match parse_u64_strict(ge01) {
+                        .Some(declared) => {
+                            let actual: u64 = g.transactions.len()
+                            if declared != actual {
+                                let err: EdiError = .CountMismatch {
+                                    scope: .X12Group,
+                                    index: gi,
+                                    declared,
+                                    actual,
+                                }
+                                push_issue(mut issues, err, "group ${gi}: GE01 declared ${declared} transactions, actual ${actual}")
+                            }
+                        },
+                        .None => {
+                            let err: EdiError = .InvalidCountField { scope: .X12Group, index: gi }
+                            push_issue(mut issues, err, "group ${gi}: GE01 transaction count '${ge01}' is not a valid unsigned integer")
+                        },
+                    }
+                },
+                _ => {
+                    let err: EdiError = .MissingRequiredElement { scope: .X12Group, position: 1u8 }
+                    push_issue(mut issues, err, "group ${gi}: GE01 transaction count is missing")
+                },
+            }
+
+            // GE02 == GS06
+            match g.ge.field_str(2u64) {
+                .Some(ge02) if !ge02.is_empty() => {
+                    if !gs06.is_empty() && gs06 != ge02 {
+                        let err: EdiError = .ControlNumberMismatch { scope: .X12Group, index: gi }
+                        push_issue(mut issues, err, "group ${gi}: GS06 ('${gs06}') != GE02 ('${ge02}')")
+                    }
+                },
+                _ => {
+                    let err: EdiError = .MissingRequiredElement { scope: .X12Group, position: 2u8 }
+                    push_issue(mut issues, err, "group ${gi}: GE02 group control number is missing")
+                },
+            }
+
+            // Transaction Sets (ST..SE)
+            for ti in 0u64..g.transactions.len() {
+                if g.transactions.get_view(ti) is .Some(tx) {
+                    if tx.st.id != "ST" {
+                        let err: EdiError = .MissingEnvelopeSegment { scope: .X12Transaction, at: ti }
+                        push_issue(mut issues, err, "group ${gi} tx ${ti}: expected ST header, found '${tx.st.id}'")
+                    }
+                    if tx.se.id != "SE" {
+                        let err: EdiError = .MissingEnvelopeSegment { scope: .X12Transaction, at: ti }
+                        push_issue(mut issues, err, "group ${gi} tx ${ti}: expected SE trailer, found '${tx.se.id}'")
+                    }
+                    let st01: view str = tx.st.field_str(1u64) ?? ""
+                    if st01.is_empty() {
+                        let err: EdiError = .MissingRequiredElement { scope: .X12Transaction, position: 1u8 }
+                        push_issue(mut issues, err, "group ${gi} tx ${ti}: ST01 transaction set ID is missing")
+                    }
+                    let st02: view str = tx.st.field_str(2u64) ?? ""
+                    if st02.is_empty() {
+                        let err: EdiError = .MissingRequiredElement { scope: .X12Transaction, position: 2u8 }
+                        push_issue(mut issues, err, "group ${gi} tx ${ti}: ST02 transaction control number is missing")
+                    }
+
+                    // SE01 == segments.len() + 2 (includes ST and SE)
+                    match tx.se.field_str(1u64) {
+                        .Some(se01) if !se01.is_empty() => {
+                            match parse_u64_strict(se01) {
+                                .Some(declared) => {
+                                    let actual: u64 = tx.segment_count()
+                                    if declared != actual {
+                                        let err: EdiError = .CountMismatch {
+                                            scope: .X12Transaction,
+                                            index: ti,
+                                            declared,
+                                            actual,
+                                        }
+                                        push_issue(mut issues, err, "group ${gi} tx ${ti}: SE01 declared ${declared} segments, actual ${actual}")
+                                    }
+                                },
+                                .None => {
+                                    let err: EdiError = .InvalidCountField { scope: .X12Transaction, index: ti }
+                                    push_issue(mut issues, err, "group ${gi} tx ${ti}: SE01 count '${se01}' is not a valid unsigned integer")
+                                },
+                            }
+                        },
+                        _ => {
+                            let err: EdiError = .MissingRequiredElement { scope: .X12Transaction, position: 1u8 }
+                            push_issue(mut issues, err, "group ${gi} tx ${ti}: SE01 segment count is missing")
+                        },
+                    }
+
+                    // SE02 == ST02
+                    match tx.se.field_str(2u64) {
+                        .Some(se02) if !se02.is_empty() => {
+                            if !st02.is_empty() && st02 != se02 {
+                                let err: EdiError = .ControlNumberMismatch { scope: .X12Transaction, index: ti }
+                                push_issue(mut issues, err, "group ${gi} tx ${ti}: ST02 ('${st02}') != SE02 ('${se02}')")
+                            }
+                        },
+                        _ => {
+                            let err: EdiError = .MissingRequiredElement { scope: .X12Transaction, position: 2u8 }
+                            push_issue(mut issues, err, "group ${gi} tx ${ti}: SE02 transaction control number is missing")
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    issues
+}
+
+/// Validate all ASC X12 envelope invariants, fixed `ISA01..ISA16` widths, control-number parity
+/// (`ISA13 == IEA02`, `GS06 == GE02`, `ST02 == SE02`), and control counts (`SE01`, `GE01`, `IEA01`).
+/// Fails with the first detected `EdiError`.
+pub fn validate_x12(interchange: X12Interchange) fails { EdiError } {
+    let issues: Vec<ValidationIssue> = collect_x12_issues(interchange)
+    if issues.get_view(0u64) is .Some(first) {
+        fail first.error
+    }
+}
+
+// --- ASC X12 Canonical Writer ---
+
+/// Optional line break emitted after each X12 segment terminator (ignored when segment terminator itself is `\n` or `\r`).
+@derive(Copy, Eq, Show)
+pub enum X12LineEnding {
+    /// Emit compact wire format with no extra newlines after the segment terminator.
+    None,
+    /// Emit `\n` after each segment terminator (human-readable Unix format).
+    Lf,
+    /// Emit `\r\n` after each segment terminator (human-readable CRLF production format).
+    CrLf,
+}
+
+/// Formatting options for `format_x12_with`.
+@derive(Copy, Eq, Show)
+pub struct X12FormatOptions {
+    /// Line ending appended after each segment terminator (when terminator is not `\r` or `\n`).
+    pub line_ending: X12LineEnding = .None,
+}
+
+priv fn write_x12_line_ending(mut out: std.bytes.Bytes, seg_term: u8, le: X12LineEnding) {
+    if seg_term == 10u8 || seg_term == 13u8 {
+        return
+    }
+    match le {
+        .None => {},
+        .Lf => out.push_byte(10u8),
+        .CrLf => {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        },
+    }
+}
+
+priv fn write_x12_isa_segment(mut out: std.bytes.Bytes, isa: X12Segment, delims: X12Delimiters, le: X12LineEnding) {
+    out.push_str(isa.id)
+    for i in 0u64..isa.elements.len() {
+        out.push_byte(delims.element)
+        if isa.elements.get_view(i) is .Some(el) {
+            out.push_str(el.value())
+        }
+    }
+    out.push_byte(delims.segment)
+    write_x12_line_ending(mut out, delims.segment, le)
+}
+
+priv fn write_x12_segment(mut out: std.bytes.Bytes, seg: X12Segment, delims: X12Delimiters, le: X12LineEnding) {
+    out.push_str(seg.id)
+    for i in 0u64..seg.elements.len() {
+        out.push_byte(delims.element)
+        if seg.elements.get_view(i) is .Some(el) {
+            write_x12_element(mut out, el, delims)
+        }
+    }
+    out.push_byte(delims.segment)
+    write_x12_line_ending(mut out, delims.segment, le)
+}
+
+/// Format an `X12Interchange` using the specified `X12FormatOptions` (e.g. compact wire vs `~` + `\n` / `\r\n`).
+pub fn format_x12_with(interchange: X12Interchange, options: X12FormatOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let d: X12Delimiters = interchange.delimiters
+    let le: X12LineEnding = options.line_ending
+
+    write_x12_isa_segment(mut out, interchange.isa, d, le)
+    for gi in 0u64..interchange.groups.len() {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            write_x12_segment(mut out, g.gs, d, le)
+            for ti in 0u64..g.transactions.len() {
+                if g.transactions.get_view(ti) is .Some(tx) {
+                    write_x12_segment(mut out, tx.st, d, le)
+                    for si in 0u64..tx.segments.len() {
+                        if tx.segments.get_view(si) is .Some(seg) {
+                            write_x12_segment(mut out, seg, d, le)
+                        }
+                    }
+                    write_x12_segment(mut out, tx.se, d, le)
+                }
+            }
+            write_x12_segment(mut out, g.ge, d, le)
+        }
+    }
+    write_x12_segment(mut out, interchange.iea, d, le)
+    out.to_str() ?? ""
+}
+
+/// Format an `X12Interchange` in compact canonical ASC X12 wire syntax (no extra CR/LF after segment terminator).
+pub fn format_x12(interchange: X12Interchange) -> str {
+    format_x12_with(interchange, X12FormatOptions { line_ending: .None })
+}
+
+// --- ASC X12 997 Functional Acknowledgement Generator ---
+
+/// Options controlling `build_x12_997` Functional Acknowledgement generation.
+@derive(Eq, Show)
+pub struct X12AckOptions {
+    /// 9-digit Interchange Control Number (`ISA13` / `IEA02`) for the generated 997 interchange.
+    pub interchange_control_number: str = "000000001",
+    /// Functional Group Control Number (`GS06` / `GE02`) for the `FA` group.
+    pub group_control_number: str = "1",
+    /// 8-digit preparation date (`CCYYMMDD`, e.g. `"20260115"`); `ISA09` uses trailing `YYMMDD`.
+    pub date_ccyymmdd: str = "20260101",
+    /// 4-digit preparation time (`HHMM`, e.g. `"1430"`).
+    pub time_hhmm: str = "0000",
+    /// Whether to emit `AK2`/`AK5` blocks for accepted transaction sets as well as rejected ones.
+    pub include_ak2_for_accepted: bool = true,
+}
+
+priv fn pad_right_spaces(s: str, width: u64) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(width)
+    let copy_len: u64 = std.num.min<u64>(b.len(), width)
+    for i in 0u64..copy_len {
+        out.push_byte(b[i])
+    }
+    for _ in copy_len..width {
+        out.push_byte(32u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pad_left_zeros(s: str, width: u64) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(width)
+    if b.len() >= width {
+        let start: u64 = b.len() - width
+        for i in start..b.len() {
+            out.push_byte(b[i])
+        }
+    } else {
+        let pad: u64 = width - b.len()
+        for _ in 0u64..pad {
+            out.push_byte(48u8)
+        }
+        for i in 0u64..b.len() {
+            out.push_byte(b[i])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn trim_ascii_spaces(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let lo: u64 = 0u64
+    while lo < n && b[lo] == 32u8 {
+        lo += 1u64
+    }
+    let hi: u64 = n
+    while hi > lo && b[hi - 1u64] == 32u8 {
+        hi -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(b[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Evaluate a single X12 transaction set for 997 `AK5` reporting.
+/// Returns `.None` if accepted, or `.Some(ak502_error_code)` if rejected.
+priv fn evaluate_tx_for_997(tx: X12Transaction) -> Option<str> {
+    let st01: view str = tx.st.field_str(1u64) ?? ""
+    if st01.is_empty() {
+        return .Some("6") // Missing or invalid transaction set identifier
+    }
+    let st02: view str = tx.st.field_str(2u64) ?? ""
+    let se02: view str = tx.se.field_str(2u64) ?? ""
+    if st02.is_empty() || se02.is_empty() || st02 != se02 {
+        return .Some("7") // Missing or invalid transaction set control number
+    }
+    let se01: view str = tx.se.field_str(1u64) ?? ""
+    match parse_u64_strict(se01) {
+        .Some(declared) => {
+            if declared != tx.segment_count() {
+                return .Some("4") // Number of included segments does not match actual count
+            }
+        },
+        .None => return .Some("4"),
+    }
+    .None
+}
+
+/// Generate a valid ASC X12 `997` Functional Acknowledgement interchange (`ISA`/`GS*FA`/`ST*997`..`AK1`/`AK2`/`AK5`/`AK9`..`SE`/`GE`/`IEA`)
+/// responding to every functional group in `original`.
+///
+/// Automatically swaps sender/receiver qualifiers & IDs (`ISA05`/`ISA06` <-> `ISA07`/`ISA08` and `GS02` <-> `GS03`),
+/// inspects every group and transaction set to emit accurate `AK5` (`A`/`R` + error code) and `AK9` (`A`/`P`/`R` + counts),
+/// and computes all `SE01`, `GE01`, and `IEA01` control counts so the returned interchange passes `validate_x12`.
+pub fn build_x12_997(original: X12Interchange, options: X12AckOptions) -> X12Interchange fails { EdiError } {
+    if original.isa.elements.len() != 16u64 {
+        fail .InvalidIsaElementCount { expected: 16u64, found: original.isa.elements.len() }
+    }
+    let d: X12Delimiters = original.delimiters
+    let date_full: str = if options.date_ccyymmdd.len() == 8u64 {
+        options.date_ccyymmdd.clone()
+    } else {
+        "20260101"
+    }
+    let date_yy: str = date_full[2u64..8u64].clone()
+    let time_hhmm: str = if options.time_hhmm.len() == 4u64 {
+        options.time_hhmm.clone()
+    } else {
+        "0000"
+    }
+    let isa_ctrl: str = pad_left_zeros(options.interchange_control_number, 9u64)
+
+    // Swap ISA05/ISA06 (original sender) <-> ISA07/ISA08 (original receiver)
+    let orig_s_qual: view str = original.isa.field_str(5u64) ?? "ZZ"
+    let orig_s_id: view str = original.isa.field_str(6u64) ?? ""
+    let orig_r_qual: view str = original.isa.field_str(7u64) ?? "ZZ"
+    let orig_r_id: view str = original.isa.field_str(8u64) ?? ""
+    let orig_ver: view str = original.isa.field_str(12u64) ?? "00501"
+    let orig_usage: view str = original.isa.field_str(15u64) ?? "P"
+
+    let isa_vals: Vec<str> = Vec.with_capacity<str>(16u64)
+    isa_vals.push("00")
+    isa_vals.push(pad_right_spaces("", 10u64))
+    isa_vals.push("00")
+    isa_vals.push(pad_right_spaces("", 10u64))
+    isa_vals.push(pad_right_spaces(orig_r_qual, 2u64))
+    isa_vals.push(pad_right_spaces(orig_r_id, 15u64))
+    isa_vals.push(pad_right_spaces(orig_s_qual, 2u64))
+    isa_vals.push(pad_right_spaces(orig_s_id, 15u64))
+    isa_vals.push(date_yy)
+    isa_vals.push(time_hhmm.clone())
+    isa_vals.push(ascii_byte_to_str(d.isa11_byte))
+    isa_vals.push(pad_left_zeros(orig_ver, 5u64))
+    isa_vals.push(isa_ctrl.clone())
+    isa_vals.push("0")
+    isa_vals.push(if orig_usage == "P" || orig_usage == "T" || orig_usage == "I" { orig_usage.to_owned() } else { "P" })
+    isa_vals.push(ascii_byte_to_str(d.component))
+    let ack_isa: X12Segment = X12Segment.from_values("ISA", isa_vals)
+
+    // Determine GS sender/receiver & version from first group (or fallback to trimmed ISA IDs)
+    let gs_sender: str = if original.groups.get_view(0u64) is .Some(g0) {
+        let r0: view str = g0.gs.field_str(3u64) ?? ""
+        if !r0.is_empty() { r0.to_owned() } else { trim_ascii_spaces(orig_r_id) }
+    } else {
+        trim_ascii_spaces(orig_r_id)
+    }
+    let gs_receiver: str = if original.groups.get_view(0u64) is .Some(g0) {
+        let s0: view str = g0.gs.field_str(2u64) ?? ""
+        if !s0.is_empty() { s0.to_owned() } else { trim_ascii_spaces(orig_s_id) }
+    } else {
+        trim_ascii_spaces(orig_s_id)
+    }
+    let gs_ver: str = if original.groups.get_view(0u64) is .Some(g0) {
+        let v0: view str = g0.gs.field_str(8u64) ?? ""
+        if !v0.is_empty() { v0.to_owned() } else { "005010" }
+    } else {
+        "005010"
+    }
+    let grp_ctrl: str = if !options.group_control_number.is_empty() {
+        options.group_control_number.clone()
+    } else {
+        "1"
+    }
+
+    let gs_vals: Vec<str> = Vec.with_capacity<str>(8u64)
+    gs_vals.push("FA")
+    gs_vals.push(gs_sender)
+    gs_vals.push(gs_receiver)
+    gs_vals.push(date_full)
+    gs_vals.push(time_hhmm)
+    gs_vals.push(grp_ctrl.clone())
+    gs_vals.push("X")
+    gs_vals.push(gs_ver)
+    let ack_gs: X12Segment = X12Segment.from_values("GS", gs_vals)
+
+    let ack_txs: Vec<X12Transaction> = Vec.new<X12Transaction>()
+    for gi in 0u64..original.groups.len() {
+        if original.groups.get_view(gi) is .Some(orig_g) {
+            let tx_ctrl: str = pad_left_zeros(u64_to_decimal_str(gi + 1u64), 4u64)
+            let st_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+            st_vals.push("997")
+            st_vals.push(tx_ctrl.clone())
+            let ack_st: X12Segment = X12Segment.from_values("ST", st_vals)
+
+            let body: Vec<X12Segment> = Vec.new<X12Segment>()
+
+            // AK1*<GS01>*<GS06>
+            let ak1_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+            ak1_vals.push((orig_g.gs.field_str(1u64) ?? "").to_owned())
+            ak1_vals.push((orig_g.gs.field_str(6u64) ?? "").to_owned())
+            body.push(X12Segment.from_values("AK1", ak1_vals))
+
+            // Evaluate every transaction set inside orig_g
+            let received: u64 = orig_g.transactions.len()
+            let accepted: u64 = 0u64
+            for ti in 0u64..received {
+                if orig_g.transactions.get_view(ti) is .Some(orig_tx) {
+                    let tx_err: Option<str> = evaluate_tx_for_997(orig_tx)
+                    let is_ok: bool = tx_err.is_none()
+                    if is_ok {
+                        accepted += 1u64
+                    }
+                    if !is_ok || options.include_ak2_for_accepted {
+                        let ak2_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+                        ak2_vals.push((orig_tx.st.field_str(1u64) ?? "").to_owned())
+                        ak2_vals.push((orig_tx.st.field_str(2u64) ?? "").to_owned())
+                        body.push(X12Segment.from_values("AK2", ak2_vals))
+
+                        let ak5_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+                        match tx_err {
+                            .None => ak5_vals.push("A"),
+                            .Some(code) => {
+                                ak5_vals.push("R")
+                                ak5_vals.push(code)
+                            },
+                        }
+                        body.push(X12Segment.from_values("AK5", ak5_vals))
+                    }
+                }
+            }
+
+            // Evaluate group envelope (GS06 == GE02 and GE01 == received)
+            let orig_gs06: view str = orig_g.gs.field_str(6u64) ?? ""
+            let orig_ge01: view str = orig_g.ge.field_str(1u64) ?? ""
+            let orig_ge02: view str = orig_g.ge.field_str(2u64) ?? ""
+            let group_err: Option<str> = if orig_gs06.is_empty() || orig_ge02.is_empty() || orig_gs06 != orig_ge02 {
+                .Some("4") // Group control number in GS06 and GE02 do not agree
+            } else {
+                match parse_u64_strict(orig_ge01) {
+                    .Some(decl) if decl == received => .None,
+                    _ => .Some("5"), // Number of included transaction sets does not match actual count
+                }
+            }
+            let included_str: str = match parse_u64_strict(orig_ge01) {
+                .Some(decl) => u64_to_decimal_str(decl),
+                .None => u64_to_decimal_str(received),
+            }
+            let ak9_status: str = if group_err.is_some() {
+                "R"
+            } else if accepted == received {
+                "A"
+            } else if accepted > 0u64 {
+                "P"
+            } else {
+                "R"
+            }
+
+            let ak9_vals: Vec<str> = Vec.with_capacity<str>(5u64)
+            ak9_vals.push(ak9_status)
+            ak9_vals.push(included_str)
+            ak9_vals.push(u64_to_decimal_str(received))
+            ak9_vals.push(u64_to_decimal_str(accepted))
+            if group_err is .Some(g_code) {
+                ak9_vals.push(g_code)
+            }
+            body.push(X12Segment.from_values("AK9", ak9_vals))
+
+            // SE*<total_segments>*<tx_ctrl>
+            let se_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+            se_vals.push(u64_to_decimal_str(body.len() + 2u64))
+            se_vals.push(tx_ctrl)
+            let ack_se: X12Segment = X12Segment.from_values("SE", se_vals)
+
+            ack_txs.push(X12Transaction { st: ack_st, segments: body, se: ack_se })
+        }
+    }
+
+    let ge_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+    ge_vals.push(u64_to_decimal_str(ack_txs.len()))
+    ge_vals.push(grp_ctrl)
+    let ack_ge: X12Segment = X12Segment.from_values("GE", ge_vals)
+
+    let ack_groups: Vec<X12FunctionalGroup> = Vec.with_capacity<X12FunctionalGroup>(1u64)
+    ack_groups.push(X12FunctionalGroup { gs: ack_gs, transactions: ack_txs, ge: ack_ge })
+
+    let iea_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+    iea_vals.push(u64_to_decimal_str(ack_groups.len()))
+    iea_vals.push(isa_ctrl)
+    let ack_iea: X12Segment = X12Segment.from_values("IEA", iea_vals)
+
+    X12Interchange {
+        delimiters: d,
+        isa: ack_isa,
+        groups: ack_groups,
+        iea: ack_iea,
+    }
+}

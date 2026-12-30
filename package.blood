@@ -1,0 +1,10 @@
+/// Pure Blood ASC X12 (4010/5010) and UN/EDIFACT (ISO 9735 v3/v4) EDI parser,
+/// zero-allocation envelope peeker, control-number & count validator, 997 ACK generator,
+/// fluent builders, canonical writers, and RFC 8259 JSON bridge.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "edi_x12_edifact"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,624 @@
+/// Fluent & in-place builders for ASC X12 (`X12Builder`, `X12GroupBuilder`, `X12TransactionBuilder`)
+/// and UN/EDIFACT (`EdifactBuilder`, `EdifactGroupBuilder`, `EdifactMessageBuilder`).
+///
+/// Every builder automatically computes exact control counts (`SE01`, `GE01`, `IEA01`, `UNT.0074`,
+/// `UNE.0060`, `UNZ.0036`) and matching control references so constructed envelopes validate cleanly.
+namespace edi_x12_edifact
+
+// --- ASC X12 Builders ---
+
+/// Fluent builder for an ASC X12 Transaction Set (`ST..SE`).
+/// Automatically computes `SE01` (segment count including `ST` and `SE`) and `SE02 == ST02`.
+pub struct X12TransactionBuilder {
+    priv tx_id: str,
+    priv control_number: str,
+    priv impl_ref: Option<str>,
+    priv segments: Vec<X12Segment>,
+}
+
+/// Start building an ASC X12 Transaction Set (`ST01 = tx_id`, `ST02 = control_number`).
+pub fn X12TransactionBuilder.new(tx_id: str, control_number: str) -> X12TransactionBuilder {
+    X12TransactionBuilder {
+        tx_id: tx_id.clone(),
+        control_number: control_number.clone(),
+        impl_ref: .None,
+        segments: Vec.new<X12Segment>(),
+    }
+}
+
+/// Set optional `ST03` Implementation Convention Reference (ASC X12 5010, e.g. `"005010X222A1"`).
+pub fn X12TransactionBuilder.implementation_reference(move b: X12TransactionBuilder, ref_code: str) -> X12TransactionBuilder {
+    b.impl_ref = .Some(ref_code.clone())
+    b
+}
+
+/// Append a pre-built `X12Segment` in place.
+pub fn X12TransactionBuilder.push_segment(mut b: X12TransactionBuilder, move seg: X12Segment) {
+    b.segments.push(move seg)
+}
+
+/// Append a simple-value `X12Segment` in place.
+pub fn X12TransactionBuilder.push_simple(mut b: X12TransactionBuilder, id: str, values: Vec<str>) {
+    b.segments.push(X12Segment.from_values(id, values))
+}
+
+/// Fluent method appending a pre-built `X12Segment`.
+pub fn X12TransactionBuilder.add_segment(move b: X12TransactionBuilder, move seg: X12Segment) -> X12TransactionBuilder {
+    b.segments.push(move seg)
+    b
+}
+
+/// Fluent method appending a simple-value `X12Segment`.
+pub fn X12TransactionBuilder.segment(move b: X12TransactionBuilder, id: str, values: Vec<str>) -> X12TransactionBuilder {
+    b.segments.push(X12Segment.from_values(id, values))
+    b
+}
+
+/// Finalize the `X12Transaction`, computing `SE01 = segments.len() + 2` and `SE02 = ST02`.
+pub fn X12TransactionBuilder.build(move b: X12TransactionBuilder) -> X12Transaction {
+    let st_vals: Vec<str> = Vec.with_capacity<str>(3u64)
+    st_vals.push(b.tx_id)
+    st_vals.push(b.control_number.clone())
+    if b.impl_ref is .Some(ir) {
+        if !ir.is_empty() {
+            st_vals.push(ir)
+        }
+    }
+    let st: X12Segment = X12Segment.from_values("ST", st_vals)
+
+    let se_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+    se_vals.push(u64_to_decimal_str(b.segments.len() + 2u64))
+    se_vals.push(b.control_number)
+    let se: X12Segment = X12Segment.from_values("SE", se_vals)
+
+    X12Transaction { st, segments: b.segments, se }
+}
+
+/// Named parameters for creating an ASC X12 Functional Group (`GS..GE`).
+@derive(Eq, Show)
+pub struct X12GroupHeader {
+    /// `GS01` Functional Identifier Code (e.g. `"PO"`, `"IN"`, `"SH"`, `"HC"`, `"HP"`, `"FA"`).
+    pub functional_id: str,
+    /// `GS02` Application Sender's Code.
+    pub app_sender: str,
+    /// `GS03` Application Receiver's Code.
+    pub app_receiver: str,
+    /// `GS04` Group preparation date (`CCYYMMDD`).
+    pub date_ccyymmdd: str = "20260101",
+    /// `GS05` Group preparation time (`HHMM`).
+    pub time_hhmm: str = "0000",
+    /// `GS06` Group Control Number (matched automatically in `GE02`).
+    pub control_number: str = "1",
+    /// `GS07` Responsible Agency Code (`"X"` for ASC X12).
+    pub responsible_agency: str = "X",
+    /// `GS08` Version / Release / Industry Identifier Code (e.g. `"004010"`, `"005010X222A1"`).
+    pub version_release: str = "005010",
+}
+
+/// Fluent builder for an ASC X12 Functional Group (`GS..GE`).
+/// Automatically computes `GE01 = transactions.len()` and `GE02 = GS06`.
+pub struct X12GroupBuilder {
+    priv header: X12GroupHeader,
+    priv transactions: Vec<X12Transaction>,
+}
+
+/// Start building an ASC X12 Functional Group from a named `X12GroupHeader`.
+pub fn X12GroupBuilder.new(header: X12GroupHeader) -> X12GroupBuilder {
+    X12GroupBuilder {
+        header: header.clone(),
+        transactions: Vec.new<X12Transaction>(),
+    }
+}
+
+/// Override `GS07` Responsible Agency Code (default `"X"` for ASC X12).
+pub fn X12GroupBuilder.responsible_agency(move b: X12GroupBuilder, agency: str) -> X12GroupBuilder {
+    b.header.responsible_agency = agency.clone()
+    b
+}
+
+/// Append an `X12Transaction` in place.
+pub fn X12GroupBuilder.push_transaction(mut b: X12GroupBuilder, move tx: X12Transaction) {
+    b.transactions.push(move tx)
+}
+
+/// Fluent method appending an `X12Transaction`.
+pub fn X12GroupBuilder.add_transaction(move b: X12GroupBuilder, move tx: X12Transaction) -> X12GroupBuilder {
+    b.transactions.push(move tx)
+    b
+}
+
+/// Finalize the `X12FunctionalGroup`, computing `GE01 = transactions.len()` and `GE02 = GS06`.
+pub fn X12GroupBuilder.build(move b: X12GroupBuilder) -> X12FunctionalGroup {
+    let gs_vals: Vec<str> = Vec.with_capacity<str>(8u64)
+    gs_vals.push(b.header.functional_id)
+    gs_vals.push(b.header.app_sender)
+    gs_vals.push(b.header.app_receiver)
+    gs_vals.push(b.header.date_ccyymmdd)
+    gs_vals.push(b.header.time_hhmm)
+    gs_vals.push(b.header.control_number.clone())
+    gs_vals.push(b.header.responsible_agency)
+    gs_vals.push(b.header.version_release)
+    let gs: X12Segment = X12Segment.from_values("GS", gs_vals)
+
+    let ge_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+    ge_vals.push(u64_to_decimal_str(b.transactions.len()))
+    ge_vals.push(b.header.control_number)
+    let ge: X12Segment = X12Segment.from_values("GE", ge_vals)
+
+    X12FunctionalGroup { gs, transactions: b.transactions, ge }
+}
+
+/// Named parameters for creating an ASC X12 Interchange (`ISA..IEA`).
+@derive(Eq, Show)
+pub struct X12InterchangeHeader {
+    /// `ISA05` Interchange Sender ID Qualifier (2 chars, e.g. `"ZZ"`, `"01"`, `"12"`).
+    pub sender_qual: str = "ZZ",
+    /// `ISA06` Interchange Sender ID (automatically right-padded with spaces to 15 chars).
+    pub sender_id: str,
+    /// `ISA07` Interchange Receiver ID Qualifier (2 chars, e.g. `"ZZ"`, `"01"`, `"12"`).
+    pub receiver_qual: str = "ZZ",
+    /// `ISA08` Interchange Receiver ID (automatically right-padded with spaces to 15 chars).
+    pub receiver_id: str,
+    /// `ISA13` Interchange Control Number (automatically left-padded with `'0'` to 9 digits and matched in `IEA02`).
+    pub control_number: str = "000000001",
+    /// `ISA09` Interchange Date (`YYMMDD`).
+    pub date_yymmdd: str = "260101",
+    /// `ISA10` Interchange Time (`HHMM`).
+    pub time_hhmm: str = "0000",
+    /// `ISA12` Interchange Control Version Number (e.g. `"00501"` or `"00401"`).
+    pub version: str = "00501",
+}
+
+/// Fluent builder for a complete ASC X12 Interchange (`ISA..IEA`).
+/// Automatically pads fixed-width `ISA01..ISA16` fields and computes `IEA01 = groups.len()` and `IEA02 = ISA13`.
+pub struct X12Builder {
+    priv delimiters: X12Delimiters,
+    priv auth_qual: str,
+    priv auth_info: str,
+    priv sec_qual: str,
+    priv sec_info: str,
+    priv header: X12InterchangeHeader,
+    priv ack_requested: bool,
+    priv usage: str,
+    priv groups: Vec<X12FunctionalGroup>,
+}
+
+/// Start building an ASC X12 Interchange from a named `X12InterchangeHeader`.
+/// Automatically selects 4010 vs 5010 default delimiters based on `header.version`.
+pub fn X12Builder.new(header: X12InterchangeHeader) -> X12Builder {
+    let delims: X12Delimiters = match parse_u64_strict(header.version) {
+        .Some(v) if v < 402u64 => X12Delimiters.default_4010(),
+        _ => X12Delimiters.default_5010(),
+    }
+    X12Builder {
+        delimiters: delims,
+        auth_qual: "00",
+        auth_info: "",
+        sec_qual: "00",
+        sec_info: "",
+        header: header.clone(),
+        ack_requested: false,
+        usage: "P",
+        groups: Vec.new<X12FunctionalGroup>(),
+    }
+}
+
+/// Configure custom `X12Delimiters` for the interchange.
+pub fn X12Builder.delimiters(move b: X12Builder, delims: X12Delimiters) -> X12Builder {
+    b.delimiters = delims
+    b
+}
+
+/// Configure `ISA01` / `ISA02` authorization qualifier (2 chars) and info (10 chars).
+pub fn X12Builder.authorization(move b: X12Builder, qual: str, info: str) -> X12Builder {
+    b.auth_qual = qual.clone()
+    b.auth_info = info.clone()
+    b
+}
+
+/// Configure `ISA03` / `ISA04` security qualifier (2 chars) and info (10 chars).
+pub fn X12Builder.security(move b: X12Builder, qual: str, info: str) -> X12Builder {
+    b.sec_qual = qual.clone()
+    b.sec_info = info.clone()
+    b
+}
+
+/// Configure `ISA09` (`YYMMDD`) and `ISA10` (`HHMM`).
+pub fn X12Builder.prepared_at(move b: X12Builder, date_yymmdd: str, time_hhmm: str) -> X12Builder {
+    b.header.date_yymmdd = date_yymmdd.clone()
+    b.header.time_hhmm = time_hhmm.clone()
+    b
+}
+
+/// Configure `ISA12` interchange control version (e.g. `"00401"` or `"00501"`).
+/// Synchronizes `ISA11` and repetition-separator activation when toggling between `< 00402` and `>= 00402`.
+pub fn X12Builder.version(move b: X12Builder, version: str) -> X12Builder {
+    b.header.version = version.clone()
+    if parse_u64_strict(version) is .Some(v) {
+        if v < 402u64 {
+            b.delimiters = X12Delimiters {
+                element: b.delimiters.element,
+                repetition: .None,
+                isa11_byte: 85u8,
+                component: b.delimiters.component,
+                segment: b.delimiters.segment,
+            }
+        } else if b.delimiters.repetition.is_none() && b.delimiters.isa11_byte == 85u8 {
+            b.delimiters = X12Delimiters {
+                element: b.delimiters.element,
+                repetition: .Some(94u8),
+                isa11_byte: 94u8,
+                component: b.delimiters.component,
+                segment: b.delimiters.segment,
+            }
+        }
+    }
+    b
+}
+
+/// Configure `ISA14` acknowledgment requested flag (`false` -> `"0"`, `true` -> `"1"`).
+pub fn X12Builder.ack_requested(move b: X12Builder, ack: bool) -> X12Builder {
+    b.ack_requested = ack
+    b
+}
+
+/// Configure `ISA15` usage indicator (`"P"` Production, `"T"` Test, `"I"` Information).
+pub fn X12Builder.usage(move b: X12Builder, indicator: str) -> X12Builder {
+    b.usage = indicator.clone()
+    b
+}
+
+/// Append a functional group in place.
+pub fn X12Builder.push_group(mut b: X12Builder, move group: X12FunctionalGroup) {
+    b.groups.push(move group)
+}
+
+/// Fluent method appending a functional group.
+pub fn X12Builder.add_group(move b: X12Builder, move group: X12FunctionalGroup) -> X12Builder {
+    b.groups.push(move group)
+    b
+}
+
+/// Finalize the `X12Interchange`, formatting exact fixed-width `ISA01..ISA16` fields
+/// and computing `IEA01 = groups.len()` and `IEA02 = ISA13`.
+pub fn X12Builder.build(move b: X12Builder) -> X12Interchange {
+    let d: X12Delimiters = b.delimiters
+    let ctrl9: str = pad_left_zeros(b.header.control_number, 9u64)
+
+    let isa_vals: Vec<str> = Vec.with_capacity<str>(16u64)
+    isa_vals.push(pad_right_spaces(b.auth_qual, 2u64))
+    isa_vals.push(pad_right_spaces(b.auth_info, 10u64))
+    isa_vals.push(pad_right_spaces(b.sec_qual, 2u64))
+    isa_vals.push(pad_right_spaces(b.sec_info, 10u64))
+    isa_vals.push(pad_right_spaces(b.header.sender_qual, 2u64))
+    isa_vals.push(pad_right_spaces(b.header.sender_id, 15u64))
+    isa_vals.push(pad_right_spaces(b.header.receiver_qual, 2u64))
+    isa_vals.push(pad_right_spaces(b.header.receiver_id, 15u64))
+    isa_vals.push(pad_left_zeros(b.header.date_yymmdd, 6u64))
+    isa_vals.push(pad_left_zeros(b.header.time_hhmm, 4u64))
+    isa_vals.push(ascii_byte_to_str(d.isa11_byte))
+    isa_vals.push(pad_left_zeros(b.header.version, 5u64))
+    isa_vals.push(ctrl9.clone())
+    isa_vals.push(if b.ack_requested { "1" } else { "0" })
+    isa_vals.push(pad_right_spaces(b.usage, 1u64))
+    isa_vals.push(ascii_byte_to_str(d.component))
+    let isa: X12Segment = X12Segment.from_values("ISA", isa_vals)
+
+    let iea_vals: Vec<str> = Vec.with_capacity<str>(2u64)
+    iea_vals.push(u64_to_decimal_str(b.groups.len()))
+    iea_vals.push(ctrl9)
+    let iea: X12Segment = X12Segment.from_values("IEA", iea_vals)
+
+    X12Interchange { delimiters: d, isa, groups: b.groups, iea }
+}
+
+// --- UN/EDIFACT Builders ---
+
+/// Named parameters for creating a UN/EDIFACT Message (`UNH..UNT`).
+@derive(Eq, Show)
+pub struct EdifactMessageHeader {
+    /// `UNH.0062` Message Reference Number (matched automatically in `UNT.0062`).
+    pub reference_number: str,
+    /// `UNH.S009.0065` Message Type Identifier (e.g. `"ORDERS"`, `"INVOIC"`, `"DESADV"`, `"IFTMIN"`, `"CONTRL"`).
+    pub message_type: str,
+    /// `UNH.S009.0052` Message Version Number (default `"D"`).
+    pub version: str = "D",
+    /// `UNH.S009.0054` Message Release Number (default `"96A"`).
+    pub release: str = "96A",
+    /// `UNH.S009.0051` Controlling Agency (default `"UN"`).
+    pub agency: str = "UN",
+    /// Optional `UNH.S009.0057` Association Assigned Code (e.g. `"EAN010"`).
+    pub association_code: Option<str> = .None,
+}
+
+/// Fluent builder for a UN/EDIFACT Message (`UNH..UNT`).
+/// Automatically computes `UNT.0074 = segments.len() + 2` and `UNT.0062 = UNH.0062`.
+pub struct EdifactMessageBuilder {
+    priv header: EdifactMessageHeader,
+    priv segments: Vec<EdifactSegment>,
+}
+
+/// Start building a UN/EDIFACT Message from a named `EdifactMessageHeader`.
+pub fn EdifactMessageBuilder.new(header: EdifactMessageHeader) -> EdifactMessageBuilder {
+    EdifactMessageBuilder {
+        header: header.clone(),
+        segments: Vec.new<EdifactSegment>(),
+    }
+}
+
+/// Set optional 5th component of `UNH.S009` Association Assigned Code (e.g. `"EAN010"`).
+pub fn EdifactMessageBuilder.association_code(move b: EdifactMessageBuilder, code: str) -> EdifactMessageBuilder {
+    b.header.association_code = .Some(code.clone())
+    b
+}
+
+/// Append a pre-built `EdifactSegment` in place.
+pub fn EdifactMessageBuilder.push_segment(mut b: EdifactMessageBuilder, move seg: EdifactSegment) {
+    b.segments.push(move seg)
+}
+
+/// Append a simple-value `EdifactSegment` in place.
+pub fn EdifactMessageBuilder.push_simple(mut b: EdifactMessageBuilder, tag: str, values: Vec<str>) {
+    b.segments.push(EdifactSegment.from_values(tag, values))
+}
+
+/// Fluent method appending a pre-built `EdifactSegment`.
+pub fn EdifactMessageBuilder.add_segment(move b: EdifactMessageBuilder, move seg: EdifactSegment) -> EdifactMessageBuilder {
+    b.segments.push(move seg)
+    b
+}
+
+/// Fluent method appending a simple-value `EdifactSegment`.
+pub fn EdifactMessageBuilder.segment(move b: EdifactMessageBuilder, tag: str, values: Vec<str>) -> EdifactMessageBuilder {
+    b.segments.push(EdifactSegment.from_values(tag, values))
+    b
+}
+
+/// Finalize the `EdifactMessage`, computing `UNT.0074 = segments.len() + 2` and `UNT.0062 = UNH.0062`.
+pub fn EdifactMessageBuilder.build(move b: EdifactMessageBuilder) -> EdifactMessage {
+    let unh: EdifactSegment = EdifactSegment.new("UNH")
+    unh.push_value(b.header.reference_number)
+    let s009: Vec<str> = Vec.with_capacity<str>(5u64)
+    s009.push(b.header.message_type)
+    s009.push(b.header.version)
+    s009.push(b.header.release)
+    s009.push(b.header.agency)
+    if b.header.association_code is .Some(ac) {
+        if !ac.is_empty() {
+            s009.push(ac)
+        }
+    }
+    unh.push_composite(move s009)
+
+    let unt: EdifactSegment = EdifactSegment.new("UNT")
+    unt.push_value(u64_to_decimal_str(b.segments.len() + 2u64))
+    unt.push_value(b.header.reference_number)
+
+    EdifactMessage { unh, segments: b.segments, unt }
+}
+
+/// Named parameters for creating a UN/EDIFACT Functional Group (`UNG..UNE`).
+@derive(Eq, Show)
+pub struct EdifactGroupHeader {
+    /// `UNG.0038` Message Group Identification (e.g. `"ORDERS"`, `"INVOIC"`).
+    pub group_id: str,
+    /// `UNG.S006` Application Sender's Identification.
+    pub app_sender: str,
+    /// `UNG.S007` Application Recipient's Identification.
+    pub app_receiver: str,
+    /// `UNG.S004.0017` Preparation Date (`YYMMDD` or `CCYYMMDD`).
+    pub date: str = "260101",
+    /// `UNG.S004.0019` Preparation Time (`HHMM`).
+    pub time: str = "0000",
+    /// `UNG.0048` Group Reference Number (matched automatically in `UNE.0048`).
+    pub group_ref: str = "1",
+    /// `UNG.0051` Controlling Agency (default `"UN"`).
+    pub agency: str = "UN",
+    /// `UNG.S008.0052` Message Version Number (default `"D"`).
+    pub version: str = "D",
+    /// `UNG.S008.0054` Message Release Number (default `"96A"`).
+    pub release: str = "96A",
+}
+
+/// Fluent builder for an optional UN/EDIFACT Functional Group (`UNG..UNE`).
+/// Automatically computes `UNE.0060 = messages.len()` and `UNE.0048 = UNG.0048`.
+pub struct EdifactGroupBuilder {
+    priv header: EdifactGroupHeader,
+    priv messages: Vec<EdifactMessage>,
+}
+
+/// Start building a UN/EDIFACT Functional Group from a named `EdifactGroupHeader`.
+pub fn EdifactGroupBuilder.new(header: EdifactGroupHeader) -> EdifactGroupBuilder {
+    EdifactGroupBuilder {
+        header: header.clone(),
+        messages: Vec.new<EdifactMessage>(),
+    }
+}
+
+/// Append an `EdifactMessage` in place.
+pub fn EdifactGroupBuilder.push_message(mut b: EdifactGroupBuilder, move msg: EdifactMessage) {
+    b.messages.push(move msg)
+}
+
+/// Fluent method appending an `EdifactMessage`.
+pub fn EdifactGroupBuilder.add_message(move b: EdifactGroupBuilder, move msg: EdifactMessage) -> EdifactGroupBuilder {
+    b.messages.push(move msg)
+    b
+}
+
+/// Finalize the `EdifactGroup`, computing `UNE.0060 = messages.len()` and `UNE.0048 = UNG.0048`.
+pub fn EdifactGroupBuilder.build(move b: EdifactGroupBuilder) -> EdifactGroup {
+    let ung: EdifactSegment = EdifactSegment.new("UNG")
+    ung.push_value(b.header.group_id)
+    ung.push_value(b.header.app_sender)
+    ung.push_value(b.header.app_receiver)
+    let dt: Vec<str> = Vec.with_capacity<str>(2u64)
+    dt.push(b.header.date)
+    dt.push(b.header.time)
+    ung.push_composite(move dt)
+    ung.push_value(b.header.group_ref)
+    ung.push_value(b.header.agency)
+    let ver: Vec<str> = Vec.with_capacity<str>(2u64)
+    ver.push(b.header.version)
+    ver.push(b.header.release)
+    ung.push_composite(move ver)
+
+    let une: EdifactSegment = EdifactSegment.new("UNE")
+    une.push_value(u64_to_decimal_str(b.messages.len()))
+    une.push_value(b.header.group_ref)
+
+    EdifactGroup { ung, messages: b.messages, une }
+}
+
+/// Fluent builder for a complete UN/EDIFACT Interchange (`[UNA] UNB .. UNZ`).
+/// Automatically computes `UNZ.0036` (group count or message count) and `UNZ.0020 = UNB.0020`.
+pub struct EdifactBuilder {
+    priv has_una: bool,
+    priv delimiters: EdifactDelimiters,
+    priv syntax_id: str,
+    priv syntax_version: str,
+    priv sender_id: str,
+    priv sender_qual: Option<str>,
+    priv receiver_id: str,
+    priv receiver_qual: Option<str>,
+    priv date_yymmdd: str,
+    priv time_hhmm: str,
+    priv control_ref: str,
+    priv groups: Vec<EdifactGroup>,
+    priv messages: Vec<EdifactMessage>,
+}
+
+/// Start building a UN/EDIFACT Interchange (defaults to `UNOC:3`, standard ISO 9735 delimiters, `UNA` enabled).
+pub fn EdifactBuilder.new(sender_id: str, receiver_id: str, control_ref: str) -> EdifactBuilder {
+    EdifactBuilder {
+        has_una: true,
+        delimiters: EdifactDelimiters.default(),
+        syntax_id: "UNOC",
+        syntax_version: "3",
+        sender_id: sender_id.clone(),
+        sender_qual: .None,
+        receiver_id: receiver_id.clone(),
+        receiver_qual: .None,
+        date_yymmdd: "260101",
+        time_hhmm: "0000",
+        control_ref: control_ref.clone(),
+        groups: Vec.new<EdifactGroup>(),
+        messages: Vec.new<EdifactMessage>(),
+    }
+}
+
+/// Set whether the 9-byte `UNA` Service String Advice should be marked present.
+pub fn EdifactBuilder.with_una(move b: EdifactBuilder, emit: bool) -> EdifactBuilder {
+    b.has_una = emit
+    b
+}
+
+/// Set custom ISO 9735 delimiters (automatically enables `has_una` if delimiters are non-default).
+pub fn EdifactBuilder.delimiters(move b: EdifactBuilder, delims: EdifactDelimiters) -> EdifactBuilder {
+    b.delimiters = delims
+    if !delims.is_default() {
+        b.has_una = true
+    }
+    b
+}
+
+/// Set `UNB.S001` syntax identifier and version (e.g. `"UNOA"`, `"3"` or `"UNOC"`, `"4"`).
+pub fn EdifactBuilder.syntax(move b: EdifactBuilder, syntax_id: str, syntax_version: str) -> EdifactBuilder {
+    b.syntax_id = syntax_id.clone()
+    b.syntax_version = syntax_version.clone()
+    b
+}
+
+/// Set optional sender partner qualifier (`UNB.S002.0007`, e.g. `"14"` for EAN/GLN).
+pub fn EdifactBuilder.sender_qualifier(move b: EdifactBuilder, qual: str) -> EdifactBuilder {
+    b.sender_qual = .Some(qual.clone())
+    b
+}
+
+/// Set optional recipient partner qualifier (`UNB.S003.0007`, e.g. `"14"` for EAN/GLN).
+pub fn EdifactBuilder.receiver_qualifier(move b: EdifactBuilder, qual: str) -> EdifactBuilder {
+    b.receiver_qual = .Some(qual.clone())
+    b
+}
+
+/// Set `UNB.S004` date (`YYMMDD` in v3 or `CCYYMMDD` in v4) and time (`HHMM`).
+pub fn EdifactBuilder.prepared_at(move b: EdifactBuilder, date: str, time: str) -> EdifactBuilder {
+    b.date_yymmdd = date.clone()
+    b.time_hhmm = time.clone()
+    b
+}
+
+/// Append a direct top-level `EdifactMessage` in place.
+pub fn EdifactBuilder.push_message(mut b: EdifactBuilder, move msg: EdifactMessage) {
+    b.messages.push(move msg)
+}
+
+/// Fluent method appending a direct top-level `EdifactMessage`.
+pub fn EdifactBuilder.add_message(move b: EdifactBuilder, move msg: EdifactMessage) -> EdifactBuilder {
+    b.messages.push(move msg)
+    b
+}
+
+/// Append an `EdifactGroup` (`UNG..UNE`) in place.
+pub fn EdifactBuilder.push_group(mut b: EdifactBuilder, move group: EdifactGroup) {
+    b.groups.push(move group)
+}
+
+/// Fluent method appending an `EdifactGroup` (`UNG..UNE`).
+pub fn EdifactBuilder.add_group(move b: EdifactBuilder, move group: EdifactGroup) -> EdifactBuilder {
+    b.groups.push(move group)
+    b
+}
+
+/// Finalize the `EdifactInterchange`, computing `UNZ.0036` (group count or message count) and `UNZ.0020 = UNB.0020`.
+pub fn EdifactBuilder.build(move b: EdifactBuilder) -> EdifactInterchange {
+    let unb: EdifactSegment = EdifactSegment.new("UNB")
+
+    let s001: Vec<str> = Vec.with_capacity<str>(2u64)
+    s001.push(b.syntax_id)
+    s001.push(b.syntax_version)
+    unb.push_composite(move s001)
+
+    let s002: Vec<str> = Vec.with_capacity<str>(2u64)
+    s002.push(b.sender_id)
+    if b.sender_qual is .Some(sq) {
+        if !sq.is_empty() {
+            s002.push(sq)
+        }
+    }
+    unb.push_composite(move s002)
+
+    let s003: Vec<str> = Vec.with_capacity<str>(2u64)
+    s003.push(b.receiver_id)
+    if b.receiver_qual is .Some(rq) {
+        if !rq.is_empty() {
+            s003.push(rq)
+        }
+    }
+    unb.push_composite(move s003)
+
+    let s004: Vec<str> = Vec.with_capacity<str>(2u64)
+    s004.push(b.date_yymmdd)
+    s004.push(b.time_hhmm)
+    unb.push_composite(move s004)
+
+    unb.push_value(b.control_ref)
+
+    let top_count: u64 = if !b.groups.is_empty() {
+        b.groups.len()
+    } else {
+        b.messages.len()
+    }
+    let unz: EdifactSegment = EdifactSegment.new("UNZ")
+    unz.push_value(u64_to_decimal_str(top_count))
+    unz.push_value(b.control_ref)
+
+    EdifactInterchange {
+        has_una: b.has_una,
+        delimiters: b.delimiters,
+        unb,
+        groups: b.groups,
+        messages: b.messages,
+        unz,
+    }
+}

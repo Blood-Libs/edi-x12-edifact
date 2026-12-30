@@ -1,0 +1,479 @@
+/// Auto-detection and zero-allocation envelope peeking for ASC X12 (`ISA`, 106 bytes)
+/// and UN/EDIFACT (ISO 9735 `UNA`, 9 bytes, or standard defaults `:+.? '`).
+///
+/// `detect_edi_format`, `peek_x12_delimiters`, and `peek_edifact_una` allocate zero heap memory
+/// and are proven under `@budget(max_heap_allocs: 0)`.
+namespace edi_x12_edifact
+
+/// Fixed byte length of an ASC X12 `ISA` Interchange Control Header segment.
+pub const X12_ISA_LEN: u64 = 106u64
+
+/// Fixed byte length of a UN/EDIFACT `UNA` Service String Advice header.
+pub const EDIFACT_UNA_LEN: u64 = 9u64
+
+/// Fixed separator byte offsets inside a 106-byte ASC X12 `ISA` segment.
+priv const ISA_SEP_OFFSETS: [u64; 16] = [
+    3u64, 6u64, 17u64, 20u64, 31u64, 34u64, 50u64, 53u64,
+    69u64, 76u64, 81u64, 83u64, 89u64, 99u64, 101u64, 103u64,
+]
+
+/// Fixed byte widths for `ISA01` through `ISA16` (16 elements total).
+priv const ISA_FIELD_LENGTHS: [u64; 16] = [
+    2u64, 10u64, 2u64, 10u64, 2u64, 15u64, 2u64, 15u64,
+    6u64, 4u64, 1u64, 5u64, 9u64, 1u64, 1u64, 1u64,
+]
+
+/// Recognized EDI interchange syntax family.
+@derive(Copy, Eq, Show)
+pub enum EdiFormat {
+    /// ASC X12 (ANSI X12 EDI — begins with `ISA`).
+    X12,
+    /// UN/EDIFACT (ISO 9735 — begins with `UNA` or `UNB`).
+    Edifact,
+    /// Input does not match a known EDI envelope header.
+    Unknown,
+}
+
+/// Delimiters extracted from a fixed 106-byte ASC X12 `ISA` header.
+@derive(Copy, Eq, Show)
+pub struct X12Delimiters {
+    /// Data element separator (`ISA` byte 3, e.g. `'*'` or `'|'`).
+    pub element: u8,
+    /// Repetition separator (`ISA` byte 82, e.g. `'^'` in X12 00402+/00501; `.None` in 00401 where `ISA11` is `'U'`).
+    pub repetition: Option<u8>,
+    /// Raw `ISA11` byte (`ISA` byte 82) preserved verbatim (`'U'` in 4010 or `'^'` in 5010).
+    pub isa11_byte: u8,
+    /// Component / sub-element separator (`ISA` byte 104, e.g. `':'` or `'>'`).
+    pub component: u8,
+    /// Segment terminator (`ISA` byte 105, e.g. `'~'` or `'\n'`).
+    pub segment: u8,
+}
+
+/// Standard ASC X12 5010 delimiters (`*`, `^`, `:`, `~`).
+pub fn X12Delimiters.default_5010() -> X12Delimiters {
+    X12Delimiters {
+        element: 42u8,       // '*'
+        repetition: .Some(94u8), // '^'
+        isa11_byte: 94u8,    // '^'
+        component: 58u8,     // ':'
+        segment: 126u8,      // '~'
+    }
+}
+
+/// Standard ASC X12 4010 delimiters (`*`, no repetition separator / `ISA11='U'`, `:`, `~`).
+pub fn X12Delimiters.default_4010() -> X12Delimiters {
+    X12Delimiters {
+        element: 42u8,    // '*'
+        repetition: .None,
+        isa11_byte: 85u8, // 'U'
+        component: 58u8,  // ':'
+        segment: 126u8,   // '~'
+    }
+}
+
+/// Delimiters defined by ISO 9735 UN/EDIFACT (`UNA` Service String Advice or standard defaults `:+.? '`).
+@derive(Copy, Eq, Show)
+pub struct EdifactDelimiters {
+    /// Component data element separator (`UNA` byte 3, default `':'`).
+    pub component: u8,
+    /// Data element separator (`UNA` byte 4, default `'+'`).
+    pub element: u8,
+    /// Decimal mark (`UNA` byte 5, default `'.'` or `','`).
+    pub decimal: u8,
+    /// Release / escape character (`UNA` byte 6, default `'?'`, or `' '` when disabled).
+    pub release: u8,
+    /// Reserved byte in ISO 9735 v3 (`' '`) or repetition separator in ISO 9735 v4 (`'*'`).
+    pub reserved: u8,
+    /// Segment terminator (`UNA` byte 8, default `'\''`).
+    pub segment: u8,
+}
+
+/// ISO 9735 standard default UN/EDIFACT delimiters (`UNA:+.? '`).
+pub fn EdifactDelimiters.default() -> EdifactDelimiters {
+    EdifactDelimiters {
+        component: 58u8, // ':'
+        element: 43u8,   // '+'
+        decimal: 46u8,   // '.'
+        release: 63u8,   // '?'
+        reserved: 32u8,  // ' '
+        segment: 39u8,   // '\''
+    }
+}
+
+/// ISO 9735 v4 delimiters with `'*'` repetition separator (`UNA:+.?*'`).
+pub fn EdifactDelimiters.default_v4() -> EdifactDelimiters {
+    EdifactDelimiters {
+        component: 58u8, // ':'
+        element: 43u8,   // '+'
+        decimal: 46u8,   // '.'
+        release: 63u8,   // '?'
+        reserved: 42u8,  // '*'
+        segment: 39u8,   // '\''
+    }
+}
+
+/// Check whether `d` matches the standard ISO 9735 default delimiters (`:+.? '`).
+pub fn EdifactDelimiters.is_default(d: EdifactDelimiters) -> bool {
+    d.component == 58u8
+        && d.element == 43u8
+        && d.decimal == 46u8
+        && d.release == 63u8
+        && d.reserved == 32u8
+        && d.segment == 39u8
+}
+
+/// Result of zero-allocation `peek_edifact_una`.
+@derive(Copy, Eq, Show)
+pub struct EdifactUnaPeek {
+    /// `true` when an explicit 9-byte `UNA` Service String Advice was found.
+    pub has_una: bool,
+    /// Effective ISO 9735 delimiters (parsed from `UNA` or standard defaults `:+.? '`).
+    pub delimiters: EdifactDelimiters,
+    /// Byte offset immediately after `UNA` (or start of `UNB` when `UNA` is omitted).
+    pub payload_offset: u64,
+}
+
+// --- Zero-Alloc Internal Byte Helpers ---
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_valid_ascii_delim(b: u8) -> bool {
+    b >= 1u8 && b <= 127u8
+}
+
+/// Skip optional UTF-8 BOM (`0xEF 0xBB 0xBF`) and leading ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+priv fn skip_leading_ignorable(bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    if n >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
+        i = 3u64
+    }
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Parse an unsigned decimal integer strictly from `bytes[start..end]` with zero allocation.
+priv fn parse_u64_ascii_slice(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > bytes.len() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parse an unsigned decimal integer strictly from a `str` with zero allocation.
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    parse_u64_ascii_slice(b, 0u64, b.len())
+}
+
+/// Check whether `bytes[off..]` begins with the 3-byte ASCII tag `(b0, b1, b2)`.
+priv fn starts_with_tag3(bytes: [u8], off: u64, b0: u8, b1: u8, b2: u8) -> bool {
+    let n: u64 = bytes.len()
+    if off + 3u64 > n { return false }
+    bytes[off] == b0 && bytes[off + 1u64] == b1 && bytes[off + 2u64] == b2
+}
+
+/// Check whether an `X12Delimiters` configuration has valid, pairwise-distinct ASCII delimiters.
+priv fn validate_x12_delims(d: X12Delimiters) -> bool {
+    if !is_valid_ascii_delim(d.element)
+        || !is_valid_ascii_delim(d.component)
+        || !is_valid_ascii_delim(d.segment)
+        || !is_valid_ascii_delim(d.isa11_byte)
+    {
+        return false
+    }
+    if d.element == d.component || d.element == d.segment || d.component == d.segment {
+        return false
+    }
+    if d.repetition is .Some(rep) {
+        if !is_valid_ascii_delim(rep) { return false }
+        if rep == d.element || rep == d.component || rep == d.segment {
+            return false
+        }
+    }
+    true
+}
+
+/// Check whether an `EdifactDelimiters` configuration is valid per ISO 9735.
+priv fn validate_edifact_delims(d: EdifactDelimiters) -> bool {
+    if !is_valid_ascii_delim(d.component)
+        || !is_valid_ascii_delim(d.element)
+        || !is_valid_ascii_delim(d.release)
+        || !is_valid_ascii_delim(d.reserved)
+        || !is_valid_ascii_delim(d.segment)
+    {
+        return false
+    }
+    // ISO 9735 §7.1: decimal mark must be '.' (0x2E) or ',' (0x2C).
+    if d.decimal != 46u8 && d.decimal != 44u8 {
+        return false
+    }
+    // Core structural separators must be pairwise distinct and not space/alnum.
+    if d.component == 32u8 || d.element == 32u8 || d.segment == 32u8 {
+        return false
+    }
+    if is_ascii_alnum(d.component) || is_ascii_alnum(d.element) || is_ascii_alnum(d.segment) {
+        return false
+    }
+    if d.component == d.element || d.component == d.segment || d.element == d.segment {
+        return false
+    }
+    // Release character (if enabled, i.e. not space) must not collide with core separators.
+    if d.release != 32u8 {
+        if d.release == d.component || d.release == d.element || d.release == d.segment {
+            return false
+        }
+    }
+    // v4 repetition separator (if enabled, i.e. not space) must not collide with other delimiters.
+    if d.reserved != 32u8 {
+        if d.reserved == d.component
+            || d.reserved == d.element
+            || d.reserved == d.segment
+            || d.reserved == d.release
+        {
+            return false
+        }
+    }
+    true
+}
+
+// --- Public Zero-Allocation Auto-Detection & Envelope Peeks ---
+
+/// Auto-detect whether `bytes` starts an ASC X12 (`ISA`), UN/EDIFACT (`UNA`/`UNB`),
+/// or unknown payload. Executes with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn detect_edi_format(bytes: [u8]) -> EdiFormat {
+    let off: u64 = skip_leading_ignorable(bytes)
+    let n: u64 = bytes.len()
+    if off >= n {
+        return .Unknown
+    }
+    let rem: u64 = n - off
+
+    // ASC X12 starts with "ISA" followed by non-whitespace, non-alphanumeric element separator at offset +3.
+    if starts_with_tag3(bytes, off, 73u8, 83u8, 65u8) && rem >= 4u64 {
+        let sep: u8 = bytes[off + 3u64]
+        if is_valid_ascii_delim(sep)
+            && !is_ascii_alnum(sep)
+            && sep != 32u8
+            && sep != 9u8
+            && sep != 13u8
+            && sep != 10u8
+        {
+            if rem >= 7u64 {
+                if bytes[off + 6u64] == sep {
+                    return .X12
+                }
+            } else {
+                return .X12
+            }
+        }
+    }
+
+    // UN/EDIFACT with explicit 9-byte UNA Service String Advice.
+    if starts_with_tag3(bytes, off, 85u8, 78u8, 65u8) && rem >= EDIFACT_UNA_LEN {
+        let d: EdifactDelimiters = EdifactDelimiters {
+            component: bytes[off + 3u64],
+            element: bytes[off + 4u64],
+            decimal: bytes[off + 5u64],
+            release: bytes[off + 6u64],
+            reserved: bytes[off + 7u64],
+            segment: bytes[off + 8u64],
+        }
+        if validate_edifact_delims(d) {
+            return .Edifact
+        }
+    }
+
+    // UN/EDIFACT without UNA starts with "UNB+" (ISO 9735 default element separator '+').
+    if starts_with_tag3(bytes, off, 85u8, 78u8, 66u8) && rem >= 4u64 && bytes[off + 3u64] == 43u8 {
+        return .Edifact
+    }
+
+    .Unknown
+}
+
+/// Auto-detect EDI format from a UTF-8 `str`. Zero heap allocations.
+pub fn detect_edi_format_str(input: str) -> EdiFormat {
+    detect_edi_format(input)
+}
+
+/// Zero-allocation peek of the fixed 106-byte ASC X12 `ISA` header to extract
+/// element (`bytes[3]`), repetition (`bytes[82]`, active in X12 00402+/00501),
+/// component (`bytes[104]`), and segment terminator (`bytes[105]`) delimiters.
+///
+/// Verifies all 16 fixed separator positions inside `ISA` and pairwise delimiter distinctness.
+/// Executes with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn peek_x12_delimiters(bytes: [u8]) -> X12Delimiters fails { EdiError } {
+    let off: u64 = skip_leading_ignorable(bytes)
+    let n: u64 = bytes.len()
+    if off >= n {
+        fail .Empty
+    }
+    let rem: u64 = n - off
+    if !starts_with_tag3(bytes, off, 73u8, 83u8, 65u8) {
+        fail .InvalidIsaHeader { at: off }
+    }
+    if rem < X12_ISA_LEN {
+        fail .TruncatedIsa { expected: X12_ISA_LEN, found: rem }
+    }
+
+    let elem_sep: u8 = bytes[off + 3u64]
+    if !is_valid_ascii_delim(elem_sep)
+        || is_ascii_alnum(elem_sep)
+        || elem_sep == 32u8
+        || elem_sep == 13u8
+        || elem_sep == 10u8
+    {
+        fail .ConflictingDelimiters { at: off + 3u64 }
+    }
+
+    // Verify every fixed element separator offset in the 106-byte ISA layout.
+    for i in 1u64..16u64 {
+        let pos: u64 = ISA_SEP_OFFSETS[i]
+        if bytes[off + pos] != elem_sep {
+            fail .InvalidIsaFieldSeparator { at: off + pos }
+        }
+    }
+
+    let isa11_byte: u8 = bytes[off + 82u64]
+    let comp_sep: u8 = bytes[off + 104u64]
+    let seg_term: u8 = bytes[off + 105u64]
+
+    // In ASC X12 >= 00402 (including 00501), ISA11 is the repetition separator (e.g. '^').
+    // In 00401 and earlier (or when ISA11 is 'U' / alphanumeric / space), repetition splitting is inactive.
+    let ver_opt: Option<u64> = parse_u64_ascii_slice(bytes, off + 84u64, off + 89u64)
+    let rep_opt: Option<u8> = match ver_opt {
+        .Some(v) if v >= 402u64 && !is_ascii_alnum(isa11_byte) && isa11_byte != 32u8 => .Some(isa11_byte),
+        _ => .None,
+    }
+
+    let delims: X12Delimiters = X12Delimiters {
+        element: elem_sep,
+        repetition: rep_opt,
+        isa11_byte,
+        component: comp_sep,
+        segment: seg_term,
+    }
+    if !validate_x12_delims(delims) {
+        fail .ConflictingDelimiters { at: off }
+    }
+    delims
+}
+
+/// Zero-allocation peek of ASC X12 delimiters from a UTF-8 `str`.
+pub fn peek_x12_delimiters_str(input: str) -> X12Delimiters fails { EdiError } {
+    peek_x12_delimiters(input)?
+}
+
+/// Zero-allocation peek of UN/EDIFACT (ISO 9735) `UNA` Service String Advice (9 bytes: `UNA:+.? '`)
+/// or fallback to standard ISO 9735 defaults (`: + . ? '`) when `UNB+` starts the interchange directly.
+///
+/// Executes with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn peek_edifact_una(bytes: [u8]) -> EdifactUnaPeek fails { EdiError } {
+    let off: u64 = skip_leading_ignorable(bytes)
+    let n: u64 = bytes.len()
+    if off >= n {
+        fail .Empty
+    }
+    let rem: u64 = n - off
+
+    if starts_with_tag3(bytes, off, 85u8, 78u8, 65u8) {
+        if rem < EDIFACT_UNA_LEN {
+            fail .TruncatedUna { expected: EDIFACT_UNA_LEN, found: rem }
+        }
+        let d: EdifactDelimiters = EdifactDelimiters {
+            component: bytes[off + 3u64],
+            element: bytes[off + 4u64],
+            decimal: bytes[off + 5u64],
+            release: bytes[off + 6u64],
+            reserved: bytes[off + 7u64],
+            segment: bytes[off + 8u64],
+        }
+        if !validate_edifact_delims(d) {
+            fail .InvalidUna { at: off + 3u64 }
+        }
+        return EdifactUnaPeek {
+            has_una: true,
+            delimiters: d,
+            payload_offset: off + EDIFACT_UNA_LEN,
+        }
+    }
+
+    // Without UNA, ISO 9735 interchanges must begin with UNB using default '+' element separator.
+    if starts_with_tag3(bytes, off, 85u8, 78u8, 66u8) && rem >= 4u64 && bytes[off + 3u64] == 43u8 {
+        return EdifactUnaPeek {
+            has_una: false,
+            delimiters: EdifactDelimiters.default(),
+            payload_offset: off,
+        }
+    }
+
+    fail .InvalidEdifactHeader { at: off }
+}
+
+/// Zero-allocation peek of UN/EDIFACT `UNA` Service String Advice from a UTF-8 `str`.
+pub fn peek_edifact_una_str(input: str) -> EdifactUnaPeek fails { EdiError } {
+    peek_edifact_una(input)?
+}
+
+// --- Internal UTF-8 & Padding Helpers Shared Across X12 / EDIFACT / Builders ---
+
+/// Decode `bytes[start..end]` as owned UTF-8 `str`, mapping any invalid UTF-8 to `EdiError.InvalidUtf8`.
+priv fn slice_to_utf8_str(bytes: [u8], start: u64, end: u64) -> str fails { EdiError } {
+    if start == end {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+    }
+}
+
+/// Format an unsigned 64-bit integer to decimal ASCII `str`.
+priv fn u64_to_decimal_str(v: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_u64(v)
+    buf.to_str() ?? "0"
+}
+
+/// Convert a single ASCII byte (`<= 127`) into a 1-character `str`.
+priv fn ascii_byte_to_str(b: u8) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let safe_b: u8 = if b <= 127u8 { b } else { 63u8 }
+    buf.push_byte(safe_b)
+    buf.to_str() ?? "?"
+}

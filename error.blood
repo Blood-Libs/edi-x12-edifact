@@ -1,0 +1,124 @@
+/// Error and validation diagnostic types for ASC X12 and UN/EDIFACT (ISO 9735)
+/// envelope detection, parsing, validation, building, and JSON serialization.
+namespace edi_x12_edifact
+
+/// Envelope scope where a control-number or control-count mismatch occurred.
+@derive(Copy, Eq, Show)
+pub enum ControlScope {
+    /// X12 Interchange envelope (`ISA` / `IEA`).
+    X12Interchange,
+    /// X12 Functional Group envelope (`GS` / `GE`).
+    X12Group,
+    /// X12 Transaction Set envelope (`ST` / `SE`).
+    X12Transaction,
+    /// UN/EDIFACT Interchange envelope (`UNB` / `UNZ`).
+    EdifactInterchange,
+    /// UN/EDIFACT Functional Group envelope (`UNG` / `UNE`).
+    EdifactGroup,
+    /// UN/EDIFACT Message envelope (`UNH` / `UNT`).
+    EdifactMessage,
+}
+
+/// Format a `ControlScope` as a concise human-readable label.
+pub fn ControlScope.name(scope: ControlScope) -> str {
+    match scope {
+        .X12Interchange => "X12 ISA/IEA",
+        .X12Group => "X12 GS/GE",
+        .X12Transaction => "X12 ST/SE",
+        .EdifactInterchange => "EDIFACT UNB/UNZ",
+        .EdifactGroup => "EDIFACT UNG/UNE",
+        .EdifactMessage => "EDIFACT UNH/UNT",
+    }
+}
+
+/// Zero-allocation error type returned by EDI envelope peekers, parsers, codecs, and validators.
+@derive(Copy, Eq, Show)
+pub enum EdiError {
+    /// Input buffer or string is empty (or contains only BOM/whitespace).
+    Empty,
+    /// Input bytes are not valid UTF-8 starting near byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Input could not be recognized as either ASC X12 or UN/EDIFACT.
+    UnknownFormat { pub at: u64 },
+    /// Missing or malformed `ISA` interchange header signature at byte offset `at`.
+    InvalidIsaHeader { pub at: u64 },
+    /// `ISA` segment has fewer than the fixed 106 bytes required by ASC X12.
+    TruncatedIsa { pub expected: u64, pub found: u64 },
+    /// Expected `ISA` element separator at fixed byte offset `at`.
+    InvalidIsaFieldSeparator { pub at: u64 },
+    /// `ISA` segment must contain exactly 16 elements (`ISA01..ISA16`).
+    InvalidIsaElementCount { pub expected: u64, pub found: u64 },
+    /// Fixed-length `ISA` field `field` (1..=16) had length `found` instead of `expected`.
+    InvalidIsaFieldLength { pub field: u8, pub expected: u64, pub found: u64 },
+    /// `ISA` field `field` (e.g. `ISA09` date, `ISA10` time, `ISA12` version, `ISA13` control, `ISA14` ack, `ISA15` usage) failed syntax validation.
+    InvalidIsaFieldValue { pub field: u8 },
+    /// Delimiter bytes are invalid (non-ASCII, NUL) or collide with each other at byte offset `at`.
+    ConflictingDelimiters { pub at: u64 },
+    /// Missing or malformed UN/EDIFACT `UNA`/`UNB` header signature at byte offset `at`.
+    InvalidEdifactHeader { pub at: u64 },
+    /// `UNA` Service String Advice header has fewer than the exact 9 bytes required by ISO 9735.
+    TruncatedUna { pub expected: u64, pub found: u64 },
+    /// `UNA` Service String Advice contains an invalid decimal mark or invalid/colliding delimiter at byte offset `at`.
+    InvalidUna { pub at: u64 },
+    /// Trailing release character (`?`) with no following byte to escape at byte offset `at`.
+    DanglingReleaseChar { pub at: u64 },
+    /// Segment data reached end-of-input without a closing segment terminator at byte offset `at`.
+    UnterminatedSegment { pub at: u64 },
+    /// Segment identifier/tag is empty or syntactically invalid at byte offset `at`.
+    InvalidSegmentId { pub at: u64 },
+    /// Segment appeared in an invalid envelope position (e.g. nested `GS`, `ST` outside `GS`, trailing data after `IEA`/`UNZ`).
+    UnexpectedSegment { pub at: u64 },
+    /// Required envelope header or trailer (`ISA`/`IEA`, `GS`/`GE`, `ST`/`SE`, `UNB`/`UNZ`, `UNG`/`UNE`, `UNH`/`UNT`) is missing.
+    MissingEnvelopeSegment { pub scope: ControlScope, pub at: u64 },
+    /// Required data element `position` (1-based) in envelope segment is missing or empty.
+    MissingRequiredElement { pub scope: ControlScope, pub position: u8 },
+    /// Numeric control count field could not be parsed as an unsigned integer.
+    InvalidCountField { pub scope: ControlScope, pub index: u64 },
+    /// Header and trailer control numbers/references do not match (`ISA13 != IEA02`, `GS06 != GE02`, `ST02 != SE02`, `UNB.0020 != UNZ.0020`, `UNG.0048 != UNE.0048`, `UNH.0062 != UNT.0062`).
+    ControlNumberMismatch { pub scope: ControlScope, pub index: u64 },
+    /// Declared trailer segment/transaction/group/message count does not match actual count.
+    CountMismatch { pub scope: ControlScope, pub index: u64, pub declared: u64, pub actual: u64 },
+    /// UN/EDIFACT interchange illegally mixes top-level `UNG..UNE` functional groups and bare `UNH..UNT` messages under `UNB..UNZ`.
+    MixedEdifactGrouping,
+    /// Value supplied to a builder contains an unescaped delimiter or cannot satisfy structural invariants.
+    InvalidBuilderInput { pub field: u8 },
+}
+
+/// Format an `EdiError` as a human-readable diagnostic message.
+pub fn EdiError.format(e: EdiError) -> str {
+    match e {
+        .Empty => "EDI input is empty",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence near byte offset ${at}",
+        .UnknownFormat { at } => "unrecognized EDI format (expected ASC X12 ISA or UN/EDIFACT UNA/UNB) at byte offset ${at}",
+        .InvalidIsaHeader { at } => "invalid or missing ASC X12 ISA header at byte offset ${at}",
+        .TruncatedIsa { expected, found } => "truncated ASC X12 ISA header: expected ${expected} bytes, found ${found}",
+        .InvalidIsaFieldSeparator { at } => "expected ASC X12 ISA element separator at byte offset ${at}",
+        .InvalidIsaElementCount { expected, found } => "invalid ASC X12 ISA element count: expected ${expected}, found ${found}",
+        .InvalidIsaFieldLength { field, expected, found } => "invalid ASC X12 ISA${field} length: expected ${expected}, found ${found}",
+        .InvalidIsaFieldValue { field } => "invalid ASC X12 ISA${field} field value",
+        .ConflictingDelimiters { at } => "invalid or conflicting EDI delimiters at byte offset ${at}",
+        .InvalidEdifactHeader { at } => "invalid or missing UN/EDIFACT UNA/UNB header at byte offset ${at}",
+        .TruncatedUna { expected, found } => "truncated UN/EDIFACT UNA Service String Advice: expected ${expected} bytes, found ${found}",
+        .InvalidUna { at } => "invalid UN/EDIFACT UNA Service String Advice at byte offset ${at}",
+        .DanglingReleaseChar { at } => "dangling UN/EDIFACT release character at byte offset ${at}",
+        .UnterminatedSegment { at } => "unterminated EDI segment starting at byte offset ${at}",
+        .InvalidSegmentId { at } => "invalid or empty EDI segment identifier at byte offset ${at}",
+        .UnexpectedSegment { at } => "unexpected EDI segment in current envelope state at byte offset ${at}",
+        .MissingEnvelopeSegment { scope, at } => "missing required ${scope.name()} envelope segment at byte offset ${at}",
+        .MissingRequiredElement { scope, position } => "missing required element ${position} in ${scope.name()} envelope",
+        .InvalidCountField { scope, index } => "invalid numeric control count in ${scope.name()} (index ${index})",
+        .ControlNumberMismatch { scope, index } => "control number/reference mismatch in ${scope.name()} (index ${index})",
+        .CountMismatch { scope, index, declared, actual } => "control count mismatch in ${scope.name()} (index ${index}): declared ${declared}, actual ${actual}",
+        .MixedEdifactGrouping => "UN/EDIFACT interchange cannot mix top-level UNG/UNE groups with bare UNH/UNT messages",
+        .InvalidBuilderInput { field } => "invalid builder input for field ${field}",
+    }
+}
+
+/// Detailed validation finding returned by `collect_x12_issues` and `collect_edifact_issues`.
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    /// Underlying structured `EdiError` code.
+    pub error: EdiError,
+    /// Human-readable description including offending field or control-number context.
+    pub message: str,
+}

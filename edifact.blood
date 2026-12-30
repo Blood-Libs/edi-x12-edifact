@@ -1,0 +1,936 @@
+/// UN/EDIFACT (ISO 9735 Syntax v3 & v4) data model, release-character (`?`) codec,
+/// parser, envelope & control-count validator, and canonical writer.
+namespace edi_x12_edifact
+
+/// A UN/EDIFACT data element (simple or composite), storing unescaped component strings.
+/// A simple data element holds a single entry in `components`.
+@derive(Eq, Show)
+pub struct EdifactDataElement {
+    /// Component data elements split on unescaped component separator (`:`), already unescaped.
+    pub components: Vec<str>,
+}
+
+/// Construct a simple single-component `EdifactDataElement`.
+pub fn EdifactDataElement.simple(val: str) -> EdifactDataElement {
+    let comps: Vec<str> = Vec.with_capacity<str>(1u64)
+    comps.push(val.clone())
+    EdifactDataElement { components: comps }
+}
+
+/// Construct a composite `EdifactDataElement` from `components`.
+pub fn EdifactDataElement.composite(move components: Vec<str>) -> EdifactDataElement {
+    EdifactDataElement { components }
+}
+
+/// Borrow the first component value of `el`, or `""` if empty.
+pub fn EdifactDataElement.value(el: EdifactDataElement) -> view str {
+    el.components.get_view(0u64) ?? ""
+}
+
+/// Borrow the 0-based `idx` component of `el`.
+pub fn EdifactDataElement.component(el: EdifactDataElement, idx: u64) -> Option<view str> {
+    el.components.get_view(idx)
+}
+
+/// Return `true` when `el` is a composite data element (`components.len() > 1`).
+pub fn EdifactDataElement.is_composite(el: EdifactDataElement) -> bool {
+    el.components.len() > 1u64
+}
+
+/// A UN/EDIFACT segment (`TAG+elem1+comp1:comp2'`).
+@derive(Eq, Show)
+pub struct EdifactSegment {
+    /// 3-character uppercase alphanumeric segment tag (e.g. `"UNB"`, `"UNH"`, `"BGM"`, `"DTM"`, `"UNT"`, `"UNZ"`).
+    pub tag: str,
+    /// Ordered data elements following the tag (`elements[0]` is 1-based element 1).
+    pub elements: Vec<EdifactDataElement>,
+}
+
+/// Construct an empty `EdifactSegment` with tag `tag`.
+pub fn EdifactSegment.new(tag: str) -> EdifactSegment {
+    EdifactSegment { tag: tag.clone(), elements: Vec.new<EdifactDataElement>() }
+}
+
+/// Construct an `EdifactSegment` with simple string elements from `values`.
+pub fn EdifactSegment.from_values(tag: str, values: Vec<str>) -> EdifactSegment {
+    let elems: Vec<EdifactDataElement> = Vec.with_capacity<EdifactDataElement>(values.len())
+    for i in 0u64..values.len() {
+        if values.get_view(i) is .Some(v) {
+            elems.push(EdifactDataElement.simple(v.to_owned()))
+        }
+    }
+    EdifactSegment { tag: tag.clone(), elements: elems }
+}
+
+/// Append a simple data element to `seg` in place.
+pub fn EdifactSegment.push_value(mut seg: EdifactSegment, val: str) {
+    seg.elements.push(EdifactDataElement.simple(val))
+}
+
+/// Append a composite data element to `seg` in place.
+pub fn EdifactSegment.push_composite(mut seg: EdifactSegment, move components: Vec<str>) {
+    seg.elements.push(EdifactDataElement { components })
+}
+
+/// Append a structured `EdifactDataElement` to `seg` in place.
+pub fn EdifactSegment.push_element(mut seg: EdifactSegment, move el: EdifactDataElement) {
+    seg.elements.push(move el)
+}
+
+/// Borrow the 1-based data element at `pos` (e.g. `pos = 5` for `UNB.0020`).
+pub fn EdifactSegment.element(seg: EdifactSegment, pos: u64) -> Option<view EdifactDataElement> {
+    if pos == 0u64 {
+        return .None
+    }
+    seg.elements.get_view(pos - 1u64)
+}
+
+/// Borrow the 1-based component `comp_pos` of 1-based data element `pos`
+/// (e.g. `unh.component(2, 1)` for `UNH.S009.0065` Message Type `"ORDERS"`).
+pub fn EdifactSegment.component(seg: EdifactSegment, pos: u64, comp_pos: u64) -> Option<view str> {
+    if comp_pos == 0u64 {
+        return .None
+    }
+    if seg.element(pos) is .Some(el) {
+        return el.components.get_view(comp_pos - 1u64)
+    }
+    .None
+}
+
+/// A UN/EDIFACT Message (`UNH..UNT`), e.g. `ORDERS`, `INVOIC`, `DESADV`, `IFTMIN`, `CONTRL`.
+@derive(Eq, Show)
+pub struct EdifactMessage {
+    /// `UNH` Message Header segment.
+    pub unh: EdifactSegment,
+    /// Message body segments strictly between `UNH` and `UNT`.
+    pub segments: Vec<EdifactSegment>,
+    /// `UNT` Message Trailer segment.
+    pub unt: EdifactSegment,
+}
+
+/// Message Reference Number (`UNH.0062`).
+pub fn EdifactMessage.reference_number(msg: EdifactMessage) -> view str {
+    msg.unh.component(1u64, 1u64) ?? ""
+}
+
+/// Message Type Identifier (`UNH.S009.0065`, e.g. `"ORDERS"`, `"INVOIC"`, `"DESADV"`, `"IFTMIN"`, `"CONTRL"`).
+pub fn EdifactMessage.message_type(msg: EdifactMessage) -> view str {
+    msg.unh.component(2u64, 1u64) ?? ""
+}
+
+/// Message Version Number (`UNH.S009.0052`, e.g. `"D"`).
+pub fn EdifactMessage.message_version(msg: EdifactMessage) -> Option<view str> {
+    msg.unh.component(2u64, 2u64)
+}
+
+/// Message Release Number (`UNH.S009.0054`, e.g. `"96A"`, `"01B"`).
+pub fn EdifactMessage.message_release(msg: EdifactMessage) -> Option<view str> {
+    msg.unh.component(2u64, 3u64)
+}
+
+/// Actual total segment count in this message (including `UNH` and `UNT`).
+pub fn EdifactMessage.segment_count(msg: EdifactMessage) -> u64 {
+    msg.segments.len() + 2u64
+}
+
+/// Return clones of all body segments in `msg` matching segment tag `tag`.
+pub fn EdifactMessage.find_segments(msg: EdifactMessage, tag: str) -> Vec<EdifactSegment> {
+    let found: Vec<EdifactSegment> = Vec.new<EdifactSegment>()
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.tag == tag {
+                found.push(seg.to_owned())
+            }
+        }
+    }
+    found
+}
+
+/// An optional UN/EDIFACT Functional Group (`UNG..UNE`).
+@derive(Eq, Show)
+pub struct EdifactGroup {
+    /// `UNG` Functional Group Header segment.
+    pub ung: EdifactSegment,
+    /// Messages (`UNH..UNT`) inside this functional group.
+    pub messages: Vec<EdifactMessage>,
+    /// `UNE` Functional Group Trailer segment.
+    pub une: EdifactSegment,
+}
+
+/// Message Group Identification (`UNG.0038`, e.g. `"ORDERS"`, `"INVOIC"`).
+pub fn EdifactGroup.group_id(g: EdifactGroup) -> view str {
+    g.ung.component(1u64, 1u64) ?? ""
+}
+
+/// Group Reference Number (`UNG.0048`).
+pub fn EdifactGroup.reference_number(g: EdifactGroup) -> view str {
+    g.ung.component(5u64, 1u64) ?? ""
+}
+
+/// A complete UN/EDIFACT Interchange (`[UNA] UNB (UNG..UNE | UNH..UNT)* UNZ`).
+@derive(Eq, Show)
+pub struct EdifactInterchange {
+    /// Whether an explicit 9-byte `UNA` Service String Advice preceded `UNB`.
+    pub has_una: bool,
+    /// Active ISO 9735 delimiters.
+    pub delimiters: EdifactDelimiters,
+    /// `UNB` Interchange Header segment.
+    pub unb: EdifactSegment,
+    /// Functional groups (`UNG..UNE`), when functional grouping is used.
+    pub groups: Vec<EdifactGroup>,
+    /// Direct top-level messages (`UNH..UNT`), when functional grouping is omitted.
+    pub messages: Vec<EdifactMessage>,
+    /// `UNZ` Interchange Trailer segment.
+    pub unz: EdifactSegment,
+}
+
+/// Syntax Identifier (`UNB.S001.0001`, e.g. `"UNOA"`, `"UNOB"`, `"UNOC"`).
+pub fn EdifactInterchange.syntax_id(ic: EdifactInterchange) -> view str {
+    ic.unb.component(1u64, 1u64) ?? ""
+}
+
+/// Syntax Version Number (`UNB.S001.0002`, e.g. `"3"`, `"4"`).
+pub fn EdifactInterchange.syntax_version(ic: EdifactInterchange) -> view str {
+    ic.unb.component(1u64, 2u64) ?? ""
+}
+
+/// Interchange Control Reference (`UNB.0020`).
+pub fn EdifactInterchange.control_reference(ic: EdifactInterchange) -> view str {
+    ic.unb.component(5u64, 1u64) ?? ""
+}
+
+/// Look up a human-readable UN/EDIFACT message type description (`"ORDERS"`, `"INVOIC"`, `"DESADV"`, `"IFTMIN"`, `"CONTRL"`, etc.).
+pub fn edifact_message_name(msg_type: str) -> Option<str> {
+    if msg_type == "ORDERS" { return .Some("Purchase Order Message") }
+    if msg_type == "ORDRSP" { return .Some("Purchase Order Response Message") }
+    if msg_type == "INVOIC" { return .Some("Invoice Message") }
+    if msg_type == "DESADV" { return .Some("Despatch Advice Message") }
+    if msg_type == "RECADV" { return .Some("Receiving Advice Message") }
+    if msg_type == "IFTMIN" { return .Some("Instruction Message (Transport)") }
+    if msg_type == "IFTMCS" { return .Some("Instruction Contract Status Message") }
+    if msg_type == "CONTRL" { return .Some("Syntax and Service Report Message") }
+    if msg_type == "PRICAT" { return .Some("Price/Sales Catalogue Message") }
+    if msg_type == "INVRPT" { return .Some("Inventory Report Message") }
+    if msg_type == "REMADV" { return .Some("Remittance Advice Message") }
+    if msg_type == "PAYMUL" { return .Some("Multiple Payment Order Message") }
+    .None
+}
+
+// --- ISO 9735 §7.2 Release-Character Codec ---
+
+priv fn needs_edifact_escape(b: u8, d: EdifactDelimiters) -> bool {
+    if d.release == 32u8 {
+        return false
+    }
+    if b == d.component || b == d.element || b == d.segment || b == d.release {
+        return true
+    }
+    d.reserved != 32u8 && b == d.reserved
+}
+
+/// Escape `text` for emission into a UN/EDIFACT component using `delims.release` (typically `'?'`).
+/// Escapes `component` (`:`), `element` (`+`), `segment` (`'`), `release` (`?`), and v4 repetition separator when active.
+pub fn edifact_escape(text: str, delims: EdifactDelimiters) -> str {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    for i in 0u64..n {
+        let ch: u8 = b[i]
+        if needs_edifact_escape(ch, delims) {
+            out.push_byte(delims.release)
+        }
+        out.push_byte(ch)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_edifact_escaped(mut out: std.bytes.Bytes, text: str, delims: EdifactDelimiters) {
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if needs_edifact_escape(ch, delims) {
+            out.push_byte(delims.release)
+        }
+        out.push_byte(ch)
+    }
+}
+
+/// Unescape a single UN/EDIFACT component slice `bytes[start..end]` according to ISO 9735 §7.2.
+/// Fails with `.DanglingReleaseChar` if the slice ends with an odd trailing release character (`?`).
+priv fn edifact_unescape_slice(bytes: [u8], start: u64, end: u64, delims: EdifactDelimiters) -> str fails { EdiError } {
+    if start == end {
+        return ""
+    }
+    let rel: u8 = delims.release
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        if rel != 32u8 && b == rel {
+            if i + 1u64 >= end {
+                fail .DanglingReleaseChar { at: i }
+            }
+            out.push_byte(bytes[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+    }
+}
+
+/// Unescape a UN/EDIFACT component string (`?:` -> `:`, `?+` -> `+`, `?'` -> `'`, `??` -> `?`) per ISO 9735 §7.2.
+/// Fails with `.DanglingReleaseChar` on a lone trailing release character.
+pub fn edifact_unescape(text: str, delims: EdifactDelimiters) -> str fails { EdiError } {
+    let b: [u8] = text
+    edifact_unescape_slice(b, 0u64, b.len(), delims)?
+}
+
+// --- UN/EDIFACT Parser ---
+
+priv fn is_valid_edifact_tag(bytes: [u8], start: u64, end: u64) -> bool {
+    if end - start != 3u64 {
+        return false
+    }
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if !is_ascii_upper(b) && !is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_edifact_element_slice(bytes: [u8], start: u64, end: u64, delims: EdifactDelimiters) -> EdifactDataElement fails { EdiError } {
+    let comps: Vec<str> = Vec.new<str>()
+    let rel: u8 = delims.release
+    let cur: u64 = start
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        if rel != 32u8 && b == rel {
+            if i + 1u64 >= end {
+                fail .DanglingReleaseChar { at: i }
+            }
+            i += 2u64
+        } else if b == delims.component {
+            comps.push(edifact_unescape_slice(bytes, cur, i, delims)?)
+            i += 1u64
+            cur = i
+        } else {
+            i += 1u64
+        }
+    }
+    comps.push(edifact_unescape_slice(bytes, cur, end, delims)?)
+    EdifactDataElement { components: comps }
+}
+
+priv fn parse_edifact_segment_slice(bytes: [u8], start: u64, end: u64, delims: EdifactDelimiters) -> EdifactSegment fails { EdiError } {
+    // Segment tag is up to first unescaped element separator (or end if no elements).
+    // Segment tags themselves never contain release sequences; scan to first `delims.element`.
+    let rel: u8 = delims.release
+    let tag_end: u64 = end
+    let scan: u64 = start
+    while scan < end {
+        let b: u8 = bytes[scan]
+        if rel != 32u8 && b == rel {
+            fail .InvalidSegmentId { at: start }
+        }
+        if b == delims.element {
+            tag_end = scan
+            break
+        }
+        scan += 1u64
+    }
+    if !is_valid_edifact_tag(bytes, start, tag_end) {
+        fail .InvalidSegmentId { at: start }
+    }
+    let tag: str = slice_to_utf8_str(bytes, start, tag_end)?
+    let elements: Vec<EdifactDataElement> = Vec.new<EdifactDataElement>()
+
+    if tag_end < end {
+        let cur: u64 = tag_end + 1u64
+        let i: u64 = cur
+        while i < end {
+            let b: u8 = bytes[i]
+            if rel != 32u8 && b == rel {
+                if i + 1u64 >= end {
+                    fail .DanglingReleaseChar { at: i }
+                }
+                i += 2u64
+            } else if b == delims.element {
+                elements.push(parse_edifact_element_slice(bytes, cur, i, delims)?)
+                i += 1u64
+                cur = i
+            } else {
+                i += 1u64
+            }
+        }
+        elements.push(parse_edifact_element_slice(bytes, cur, end, delims)?)
+    }
+
+    EdifactSegment { tag, elements }
+}
+
+priv fn skip_edifact_breaks(bytes: [u8], start: u64, seg_term: u8) -> u64 {
+    let n: u64 = bytes.len()
+    let pos: u64 = start
+    if seg_term == 10u8 {
+        while pos < n && bytes[pos] == 13u8 {
+            pos += 1u64
+        }
+        return pos
+    }
+    if seg_term == 13u8 {
+        while pos < n && bytes[pos] == 10u8 {
+            pos += 1u64
+        }
+        return pos
+    }
+    while pos < n && (bytes[pos] == 13u8 || bytes[pos] == 10u8) {
+        pos += 1u64
+    }
+    pos
+}
+
+/// Find the next unescaped `delims.segment` terminator starting at `seg_start`.
+/// Accurately handles ISO 9735 §7.2 release parity: `?'` is literal, `??'` IS a terminator, `???'` is literal.
+priv fn find_edifact_segment_end(bytes: [u8], seg_start: u64, delims: EdifactDelimiters) -> u64 fails { EdiError } {
+    let n: u64 = bytes.len()
+    let rel: u8 = delims.release
+    let i: u64 = seg_start
+    while i < n {
+        let b: u8 = bytes[i]
+        if rel != 32u8 && b == rel {
+            if i + 1u64 >= n {
+                fail .DanglingReleaseChar { at: i }
+            }
+            i += 2u64
+        } else if b == delims.segment {
+            return i
+        } else {
+            i += 1u64
+        }
+    }
+    fail .UnterminatedSegment { at: seg_start }
+}
+
+/// Parse one UN/EDIFACT interchange starting at `start_off`, returning `(interchange, next_offset)`.
+priv fn parse_edifact_one_at(bytes: [u8], start_off: u64) -> (EdifactInterchange, u64) fails { EdiError } {
+    let n: u64 = bytes.len()
+    let sub: [u8] = bytes[start_off..n]
+    let rel_off: u64 = skip_leading_ignorable(sub)
+    let off: u64 = start_off + rel_off
+    if off >= n {
+        fail .Empty
+    }
+    let una: EdifactUnaPeek = peek_edifact_una(bytes[off..n])?
+    let delims: EdifactDelimiters = una.delimiters
+    let pos: u64 = off + una.payload_offset
+
+    let unb_opt: Option<EdifactSegment> = .None
+    let unz_opt: Option<EdifactSegment> = .None
+    let groups: Vec<EdifactGroup> = Vec.new<EdifactGroup>()
+    let top_messages: Vec<EdifactMessage> = Vec.new<EdifactMessage>()
+
+    let cur_ung: Option<EdifactSegment> = .None
+    let cur_group_msgs: Vec<EdifactMessage> = Vec.new<EdifactMessage>()
+    let cur_unh: Option<EdifactSegment> = .None
+    let cur_body: Vec<EdifactSegment> = Vec.new<EdifactSegment>()
+
+    while pos < n {
+        pos = skip_edifact_breaks(bytes, pos, delims.segment)
+        if pos >= n {
+            break
+        }
+        let seg_start: u64 = pos
+        let term_pos: u64 = find_edifact_segment_end(bytes, seg_start, delims)?
+        let seg_end: u64 = term_pos
+        if delims.segment == 10u8 && seg_end > seg_start && bytes[seg_end - 1u64] == 13u8 {
+            seg_end -= 1u64
+        }
+        pos = term_pos + 1u64
+
+        if seg_end == seg_start {
+            continue
+        }
+
+        let seg: EdifactSegment = parse_edifact_segment_slice(bytes, seg_start, seg_end, delims)?
+        if unb_opt.is_none() {
+            if seg.tag != "UNB" {
+                fail .MissingEnvelopeSegment { scope: .EdifactInterchange, at: seg_start }
+            }
+            unb_opt = .Some(move seg)
+            continue
+        }
+
+        if seg.tag == "UNB" {
+            fail .UnexpectedSegment { at: seg_start }
+        } else if seg.tag == "UNG" {
+            if cur_ung.is_some() || cur_unh.is_some() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_ung = .Some(move seg)
+        } else if seg.tag == "UNE" {
+            if cur_unh.is_some() {
+                fail .MissingEnvelopeSegment { scope: .EdifactMessage, at: seg_start }
+            }
+            let taken_ung: Option<EdifactSegment> = std.mem.replace(mut cur_ung, .None)
+            let .Some(ung) = taken_ung else {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            let grp_msgs: Vec<EdifactMessage> = std.mem.replace(mut cur_group_msgs, Vec.new<EdifactMessage>())
+            groups.push(EdifactGroup { ung, messages: grp_msgs, une: move seg })
+        } else if seg.tag == "UNH" {
+            if cur_unh.is_some() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_unh = .Some(move seg)
+        } else if seg.tag == "UNT" {
+            let taken_unh: Option<EdifactSegment> = std.mem.replace(mut cur_unh, .None)
+            let .Some(unh) = taken_unh else {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            let body: Vec<EdifactSegment> = std.mem.replace(mut cur_body, Vec.new<EdifactSegment>())
+            let msg: EdifactMessage = EdifactMessage { unh, segments: body, unt: move seg }
+            if cur_ung.is_some() {
+                cur_group_msgs.push(move msg)
+            } else {
+                top_messages.push(move msg)
+            }
+        } else if seg.tag == "UNZ" {
+            if cur_unh.is_some() {
+                fail .MissingEnvelopeSegment { scope: .EdifactMessage, at: seg_start }
+            }
+            if cur_ung.is_some() {
+                fail .MissingEnvelopeSegment { scope: .EdifactGroup, at: seg_start }
+            }
+            unz_opt = .Some(move seg)
+            break
+        } else {
+            if cur_unh.is_none() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_body.push(move seg)
+        }
+    }
+
+    let .Some(unb) = unb_opt else {
+        fail .MissingEnvelopeSegment { scope: .EdifactInterchange, at: n }
+    }
+    let .Some(unz) = unz_opt else {
+        if cur_unh.is_some() {
+            fail .MissingEnvelopeSegment { scope: .EdifactMessage, at: n }
+        }
+        if cur_ung.is_some() {
+            fail .MissingEnvelopeSegment { scope: .EdifactGroup, at: n }
+        }
+        fail .MissingEnvelopeSegment { scope: .EdifactInterchange, at: n }
+    }
+
+    let ic: EdifactInterchange = EdifactInterchange {
+        has_una: una.has_una,
+        delimiters: delims,
+        unb,
+        groups,
+        messages: top_messages,
+        unz,
+    }
+    (ic, pos)
+}
+
+/// Parse a single UN/EDIFACT interchange (`[UNA] UNB .. UNZ`) from raw bytes.
+/// Rejects trailing non-whitespace data after `UNZ`; use `parse_edifact_stream` for multi-interchange payloads.
+pub fn parse_edifact(bytes: [u8]) -> EdifactInterchange fails { EdiError } {
+    let (ic, next_pos): (EdifactInterchange, u64) = parse_edifact_one_at(bytes, 0u64)?
+    let n: u64 = bytes.len()
+    let tail: u64 = next_pos + skip_leading_ignorable(bytes[next_pos..n])
+    if tail < n {
+        fail .UnexpectedSegment { at: tail }
+    }
+    ic
+}
+
+/// Parse a single UN/EDIFACT interchange from a UTF-8 `str`.
+pub fn parse_edifact_str(input: str) -> EdifactInterchange fails { EdiError } {
+    parse_edifact(input)?
+}
+
+/// Parse one or more concatenated UN/EDIFACT interchanges from a single byte buffer.
+pub fn parse_edifact_stream(bytes: [u8]) -> Vec<EdifactInterchange> fails { EdiError } {
+    let n: u64 = bytes.len()
+    let pos: u64 = skip_leading_ignorable(bytes)
+    if pos >= n {
+        fail .Empty
+    }
+    let out: Vec<EdifactInterchange> = Vec.new<EdifactInterchange>()
+    while pos < n {
+        let (ic, next_pos): (EdifactInterchange, u64) = parse_edifact_one_at(bytes, pos)?
+        out.push(move ic)
+        pos = next_pos + skip_leading_ignorable(bytes[next_pos..n])
+    }
+    out
+}
+
+/// Parse a UN/EDIFACT interchange and immediately validate all ISO 9735 control references and counts.
+pub fn parse_and_validate_edifact(bytes: [u8]) -> EdifactInterchange fails { EdiError } {
+    let ic: EdifactInterchange = parse_edifact(bytes)?
+    validate_edifact(ic)?
+    ic
+}
+
+// --- UN/EDIFACT (ISO 9735) Validator ---
+
+priv fn validate_edifact_message_into(mut issues: Vec<ValidationIssue>, msg: EdifactMessage, msg_idx: u64) {
+    if msg.unh.tag != "UNH" {
+        let err: EdiError = .MissingEnvelopeSegment { scope: .EdifactMessage, at: msg_idx }
+        push_issue(mut issues, err, "message ${msg_idx}: expected UNH header, found '${msg.unh.tag}'")
+    }
+    if msg.unt.tag != "UNT" {
+        let err: EdiError = .MissingEnvelopeSegment { scope: .EdifactMessage, at: msg_idx }
+        push_issue(mut issues, err, "message ${msg_idx}: expected UNT trailer, found '${msg.unt.tag}'")
+    }
+
+    let unh_ref: view str = msg.unh.component(1u64, 1u64) ?? ""
+    if unh_ref.is_empty() {
+        let err: EdiError = .MissingRequiredElement { scope: .EdifactMessage, position: 1u8 }
+        push_issue(mut issues, err, "message ${msg_idx}: UNH.0062 message reference number is missing")
+    }
+    let msg_type: view str = msg.unh.component(2u64, 1u64) ?? ""
+    if msg_type.is_empty() {
+        let err: EdiError = .MissingRequiredElement { scope: .EdifactMessage, position: 2u8 }
+        push_issue(mut issues, err, "message ${msg_idx}: UNH.S009.0065 message type identifier is missing")
+    }
+
+    // UNT.0074 == segment_count (includes UNH and UNT)
+    match msg.unt.component(1u64, 1u64) {
+        .Some(cnt_s) if !cnt_s.is_empty() => {
+            match parse_u64_strict(cnt_s) {
+                .Some(declared) => {
+                    let actual: u64 = msg.segment_count()
+                    if declared != actual {
+                        let err: EdiError = .CountMismatch {
+                            scope: .EdifactMessage,
+                            index: msg_idx,
+                            declared,
+                            actual,
+                        }
+                        push_issue(mut issues, err, "message ${msg_idx}: UNT.0074 declared ${declared} segments, actual ${actual}")
+                    }
+                },
+                .None => {
+                    let err: EdiError = .InvalidCountField { scope: .EdifactMessage, index: msg_idx }
+                    push_issue(mut issues, err, "message ${msg_idx}: UNT.0074 '${cnt_s}' is not a valid unsigned integer")
+                },
+            }
+        },
+        _ => {
+            let err: EdiError = .MissingRequiredElement { scope: .EdifactMessage, position: 1u8 }
+            push_issue(mut issues, err, "message ${msg_idx}: UNT.0074 segment count is missing")
+        },
+    }
+
+    // UNT.0062 == UNH.0062
+    match msg.unt.component(2u64, 1u64) {
+        .Some(unt_ref) if !unt_ref.is_empty() => {
+            if !unh_ref.is_empty() && unh_ref != unt_ref {
+                let err: EdiError = .ControlNumberMismatch { scope: .EdifactMessage, index: msg_idx }
+                push_issue(mut issues, err, "message ${msg_idx}: UNH.0062 ('${unh_ref}') != UNT.0062 ('${unt_ref}')")
+            }
+        },
+        _ => {
+            let err: EdiError = .MissingRequiredElement { scope: .EdifactMessage, position: 2u8 }
+            push_issue(mut issues, err, "message ${msg_idx}: UNT.0062 message reference number is missing")
+        },
+    }
+}
+
+/// Collect all ISO 9735 envelope, control-reference (`UNB.0020 == UNZ.0020`, `UNG.0048 == UNE.0048`,
+/// `UNH.0062 == UNT.0062`), and control-count (`UNT.0074`, `UNE.0060`, `UNZ.0036`) issues.
+pub fn collect_edifact_issues(interchange: EdifactInterchange) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = Vec.new<ValidationIssue>()
+
+    if !validate_edifact_delims(interchange.delimiters) {
+        let err: EdiError = .InvalidUna { at: 0u64 }
+        push_issue(mut issues, err, err.format())
+    }
+
+    if interchange.unb.tag != "UNB" {
+        let err: EdiError = .MissingEnvelopeSegment { scope: .EdifactInterchange, at: 0u64 }
+        push_issue(mut issues, err, "expected UNB header, found '${interchange.unb.tag}'")
+    }
+    if interchange.unz.tag != "UNZ" {
+        let err: EdiError = .MissingEnvelopeSegment { scope: .EdifactInterchange, at: 0u64 }
+        push_issue(mut issues, err, "expected UNZ trailer, found '${interchange.unz.tag}'")
+    }
+
+    // ISO 9735 §5.2: cannot mix top-level UNG..UNE groups and direct UNH..UNT messages
+    if !interchange.groups.is_empty() && !interchange.messages.is_empty() {
+        let err: EdiError = .MixedEdifactGrouping
+        push_issue(mut issues, err, err.format())
+    }
+
+    let unb_syntax: view str = interchange.unb.component(1u64, 1u64) ?? ""
+    if unb_syntax.is_empty() {
+        let err: EdiError = .MissingRequiredElement { scope: .EdifactInterchange, position: 1u8 }
+        push_issue(mut issues, err, "UNB.S001.0001 syntax identifier is missing")
+    }
+    let unb_ref: view str = interchange.unb.component(5u64, 1u64) ?? ""
+    if unb_ref.is_empty() {
+        let err: EdiError = .MissingRequiredElement { scope: .EdifactInterchange, position: 5u8 }
+        push_issue(mut issues, err, "UNB.0020 interchange control reference is missing")
+    }
+
+    // UNZ.0036 == top_level_count (groups.len() if grouped else messages.len())
+    let top_level_count: u64 = if !interchange.groups.is_empty() {
+        interchange.groups.len()
+    } else {
+        interchange.messages.len()
+    }
+    match interchange.unz.component(1u64, 1u64) {
+        .Some(unz_cnt) if !unz_cnt.is_empty() => {
+            match parse_u64_strict(unz_cnt) {
+                .Some(declared) => {
+                    if declared != top_level_count {
+                        let err: EdiError = .CountMismatch {
+                            scope: .EdifactInterchange,
+                            index: 0u64,
+                            declared,
+                            actual: top_level_count,
+                        }
+                        push_issue(mut issues, err, "UNZ.0036 declared ${declared} top-level units, actual ${top_level_count}")
+                    }
+                },
+                .None => {
+                    let err: EdiError = .InvalidCountField { scope: .EdifactInterchange, index: 0u64 }
+                    push_issue(mut issues, err, "UNZ.0036 '${unz_cnt}' is not a valid unsigned integer")
+                },
+            }
+        },
+        _ => {
+            let err: EdiError = .MissingRequiredElement { scope: .EdifactInterchange, position: 1u8 }
+            push_issue(mut issues, err, "UNZ.0036 interchange control count is missing")
+        },
+    }
+
+    // UNZ.0020 == UNB.0020
+    match interchange.unz.component(2u64, 1u64) {
+        .Some(unz_ref) if !unz_ref.is_empty() => {
+            if !unb_ref.is_empty() && unb_ref != unz_ref {
+                let err: EdiError = .ControlNumberMismatch { scope: .EdifactInterchange, index: 0u64 }
+                push_issue(mut issues, err, "UNB.0020 ('${unb_ref}') != UNZ.0020 ('${unz_ref}')")
+            }
+        },
+        _ => {
+            let err: EdiError = .MissingRequiredElement { scope: .EdifactInterchange, position: 2u8 }
+            push_issue(mut issues, err, "UNZ.0020 interchange control reference is missing")
+        },
+    }
+
+    // Validate UNG..UNE groups and nested messages
+    for gi in 0u64..interchange.groups.len() {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            if g.ung.tag != "UNG" {
+                let err: EdiError = .MissingEnvelopeSegment { scope: .EdifactGroup, at: gi }
+                push_issue(mut issues, err, "group ${gi}: expected UNG header, found '${g.ung.tag}'")
+            }
+            if g.une.tag != "UNE" {
+                let err: EdiError = .MissingEnvelopeSegment { scope: .EdifactGroup, at: gi }
+                push_issue(mut issues, err, "group ${gi}: expected UNE trailer, found '${g.une.tag}'")
+            }
+            let ung_ref: view str = g.ung.component(5u64, 1u64) ?? ""
+            if ung_ref.is_empty() {
+                let err: EdiError = .MissingRequiredElement { scope: .EdifactGroup, position: 5u8 }
+                push_issue(mut issues, err, "group ${gi}: UNG.0048 group reference number is missing")
+            }
+            // UNE.0060 == group.messages.len()
+            match g.une.component(1u64, 1u64) {
+                .Some(une_cnt) if !une_cnt.is_empty() => {
+                    match parse_u64_strict(une_cnt) {
+                        .Some(declared) => {
+                            let actual: u64 = g.messages.len()
+                            if declared != actual {
+                                let err: EdiError = .CountMismatch {
+                                    scope: .EdifactGroup,
+                                    index: gi,
+                                    declared,
+                                    actual,
+                                }
+                                push_issue(mut issues, err, "group ${gi}: UNE.0060 declared ${declared} messages, actual ${actual}")
+                            }
+                        },
+                        .None => {
+                            let err: EdiError = .InvalidCountField { scope: .EdifactGroup, index: gi }
+                            push_issue(mut issues, err, "group ${gi}: UNE.0060 '${une_cnt}' is not a valid unsigned integer")
+                        },
+                    }
+                },
+                _ => {
+                    let err: EdiError = .MissingRequiredElement { scope: .EdifactGroup, position: 1u8 }
+                    push_issue(mut issues, err, "group ${gi}: UNE.0060 group control count is missing")
+                },
+            }
+            // UNE.0048 == UNG.0048
+            match g.une.component(2u64, 1u64) {
+                .Some(une_ref) if !une_ref.is_empty() => {
+                    if !ung_ref.is_empty() && ung_ref != une_ref {
+                        let err: EdiError = .ControlNumberMismatch { scope: .EdifactGroup, index: gi }
+                        push_issue(mut issues, err, "group ${gi}: UNG.0048 ('${ung_ref}') != UNE.0048 ('${une_ref}')")
+                    }
+                },
+                _ => {
+                    let err: EdiError = .MissingRequiredElement { scope: .EdifactGroup, position: 2u8 }
+                    push_issue(mut issues, err, "group ${gi}: UNE.0048 group reference number is missing")
+                },
+            }
+            for mi in 0u64..g.messages.len() {
+                if g.messages.get_view(mi) is .Some(msg) {
+                    validate_edifact_message_into(mut issues, msg, mi)
+                }
+            }
+        }
+    }
+
+    // Validate direct top-level messages
+    for mi in 0u64..interchange.messages.len() {
+        if interchange.messages.get_view(mi) is .Some(msg) {
+            validate_edifact_message_into(mut issues, msg, mi)
+        }
+    }
+
+    issues
+}
+
+/// Validate all ISO 9735 UN/EDIFACT envelope invariants (`UNB.0020 == UNZ.0020`, `UNG.0048 == UNE.0048`,
+/// `UNH.0062 == UNT.0062`, `UNT.0074`, `UNE.0060`, `UNZ.0036`, and grouping rules).
+/// Fails with the first detected `EdiError`.
+pub fn validate_edifact(interchange: EdifactInterchange) fails { EdiError } {
+    let issues: Vec<ValidationIssue> = collect_edifact_issues(interchange)
+    if issues.get_view(0u64) is .Some(first) {
+        fail first.error
+    }
+}
+
+// --- UN/EDIFACT Canonical Writer ---
+
+/// Optional line break emitted after `UNA` and each segment terminator (ignored if segment terminator is `\r` or `\n`).
+@derive(Copy, Eq, Show)
+pub enum EdifactLineEnding {
+    /// Compact wire format with no extra newlines after segment terminators.
+    None,
+    /// Append `\n` after `UNA` and each segment terminator.
+    Lf,
+    /// Append `\r\n` after `UNA` and each segment terminator.
+    CrLf,
+}
+
+/// Formatting options for `format_edifact_with`.
+@derive(Copy, Eq, Show)
+pub struct EdifactFormatOptions {
+    /// Override `UNA` header emission: `.None` emits `UNA` when `ic.has_una || !ic.delimiters.is_default()`,
+    /// `.Some(true)` always emits `UNA`, `.Some(false)` omits `UNA`.
+    pub emit_una: Option<bool> = .None,
+    /// Optional line break after `UNA` and each segment terminator.
+    pub line_ending: EdifactLineEnding = .None,
+}
+
+priv fn write_edifact_line_ending(mut out: std.bytes.Bytes, seg_term: u8, le: EdifactLineEnding) {
+    if seg_term == 10u8 || seg_term == 13u8 {
+        return
+    }
+    match le {
+        .None => {},
+        .Lf => out.push_byte(10u8),
+        .CrLf => {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        },
+    }
+}
+
+priv fn write_edifact_una(mut out: std.bytes.Bytes, d: EdifactDelimiters, le: EdifactLineEnding) {
+    out.push_str("UNA")
+    out.push_byte(d.component)
+    out.push_byte(d.element)
+    out.push_byte(d.decimal)
+    out.push_byte(d.release)
+    out.push_byte(d.reserved)
+    out.push_byte(d.segment)
+    write_edifact_line_ending(mut out, d.segment, le)
+}
+
+priv fn write_edifact_segment(mut out: std.bytes.Bytes, seg: EdifactSegment, d: EdifactDelimiters, le: EdifactLineEnding) {
+    out.push_str(seg.tag)
+    for i in 0u64..seg.elements.len() {
+        out.push_byte(d.element)
+        if seg.elements.get_view(i) is .Some(el) {
+            for ci in 0u64..el.components.len() {
+                if ci > 0u64 {
+                    out.push_byte(d.component)
+                }
+                if el.components.get_view(ci) is .Some(c) {
+                    write_edifact_escaped(mut out, c, d)
+                }
+            }
+        }
+    }
+    out.push_byte(d.segment)
+    write_edifact_line_ending(mut out, d.segment, le)
+}
+
+priv fn write_edifact_message(mut out: std.bytes.Bytes, msg: EdifactMessage, d: EdifactDelimiters, le: EdifactLineEnding) {
+    write_edifact_segment(mut out, msg.unh, d, le)
+    for si in 0u64..msg.segments.len() {
+        if msg.segments.get_view(si) is .Some(seg) {
+            write_edifact_segment(mut out, seg, d, le)
+        }
+    }
+    write_edifact_segment(mut out, msg.unt, d, le)
+}
+
+/// Format an `EdifactInterchange` using `options`, automatically escaping every delimiter
+/// via `interchange.delimiters.release` (`?`) per ISO 9735 §7.2.
+pub fn format_edifact_with(interchange: EdifactInterchange, options: EdifactFormatOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let d: EdifactDelimiters = interchange.delimiters
+    let le: EdifactLineEnding = options.line_ending
+
+    let should_emit_una: bool = match options.emit_una {
+        .Some(flag) => flag,
+        .None => interchange.has_una || !d.is_default(),
+    }
+    if should_emit_una {
+        write_edifact_una(mut out, d, le)
+    }
+
+    write_edifact_segment(mut out, interchange.unb, d, le)
+    for gi in 0u64..interchange.groups.len() {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            write_edifact_segment(mut out, g.ung, d, le)
+            for mi in 0u64..g.messages.len() {
+                if g.messages.get_view(mi) is .Some(msg) {
+                    write_edifact_message(mut out, msg, d, le)
+                }
+            }
+            write_edifact_segment(mut out, g.une, d, le)
+        }
+    }
+    for mi in 0u64..interchange.messages.len() {
+        if interchange.messages.get_view(mi) is .Some(msg) {
+            write_edifact_message(mut out, msg, d, le)
+        }
+    }
+    write_edifact_segment(mut out, interchange.unz, d, le)
+    out.to_str() ?? ""
+}
+
+/// Format an `EdifactInterchange` in compact canonical ISO 9735 wire syntax with automatic `?` escaping.
+/// Emits `UNA` when `interchange.has_una` is `true` or delimiters differ from ISO 9735 defaults.
+pub fn format_edifact(interchange: EdifactInterchange) -> str {
+    format_edifact_with(interchange, EdifactFormatOptions { emit_una: .None, line_ending: .None })
+}
