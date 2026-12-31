@@ -1,5 +1,9 @@
 # `edi_x12_edifact` — Pure Blood ASC X12 & UN/EDIFACT (ISO 9735) EDI Library
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/edi-x12-edifact@v0.2.0 --name edi_x12_edifact` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 [![CI](https://github.com/Blood-Libs/edi-x12-edifact/actions/workflows/ci.yml/badge.svg)](https://github.com/Blood-Libs/edi-x12-edifact/actions/workflows/ci.yml)
 
 Pure Blood (`v0.0.26`) parser, zero-allocation envelope peeker, structural & control-count validator, `997` Functional Acknowledgement generator, release-character (`?`) codec, fluent auto-counting builders, canonical writers, and RFC 8259 JSON bridge for **ASC X12 (ANSI X12 4010 / 5010)** and **UN/EDIFACT (ISO 9735 Syntax v3 / v4)**.
@@ -18,7 +22,7 @@ Package {
     deps: [
         Dep {
             name: "edi_x12_edifact"
-            source: .Git { url: "https://github.com/Blood-Libs/edi-x12-edifact.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/Blood-Libs/edi-x12-edifact.git", tag: "v0.2.0" }
             caps: []
         }
     ]
@@ -28,7 +32,7 @@ Package {
 Or via the Blood CLI:
 
 ```sh
-blood pkg add github:Blood-Libs/edi-x12-edifact@v0.1.0 --caps ""
+blood pkg add github:Blood-Libs/edi-x12-edifact@v0.2.0 --caps ""
 ```
 
 ## Quick Start
@@ -146,6 +150,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `edi` 0.4.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`8484274772124414818`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 92-edi-x12-edifact Benchmark Workload (ASC X12 Envelope Parse, Control-Count Validation & Segment Traversal)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.504 ms/call | 0.969 ms/call | **Blood 1.92× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1924 KiB | 2196 KiB | -12% |
+| **Native ELF binary** (stripped release) | 199.1 KiB | 367.5 KiB | -46% |
+| **Release build time** (cold) | 2.0s | 7.2s | 3.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.855 ms/call | 1.326 ms/call | **Blood 1.55× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 69.1 KiB / **22.9 KiB** | 100.0 KiB / 37.6 KiB | -39% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 42.4 KiB / **18.3 KiB** | 83.2 KiB / 36.2 KiB | -50% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (1.68s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.92× faster natively** (`0.504 ms` vs `0.969 ms`) and **Blood is 1.55× faster in WASM32** (-50% `Oz` gz), with `0 unsafe`, `caps: []`, -46% native ELF, and -12% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
