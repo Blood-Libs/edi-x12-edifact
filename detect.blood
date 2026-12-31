@@ -135,37 +135,51 @@ pub struct EdifactUnaPeek {
 
 // --- Zero-Alloc Internal Byte Helpers ---
 
+@inline
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
+@inline
 priv fn is_ascii_upper(b: u8) -> bool {
     b >= 65u8 && b <= 90u8
 }
 
+@inline
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
+@inline
 priv fn is_ascii_alnum(b: u8) -> bool {
     is_ascii_alpha(b) || is_ascii_digit(b)
 }
 
+@inline
 priv fn is_valid_ascii_delim(b: u8) -> bool {
     b >= 1u8 && b <= 127u8
 }
 
 /// Skip optional UTF-8 BOM (`0xEF 0xBB 0xBF`) and leading ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+@inline
+@overflow(wrap)
 priv fn skip_leading_ignorable(bytes: [u8]) -> u64 {
     let n: u64 = bytes.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let b0: u8 = bytes[0u64]
+    if b0 != 32u8 && b0 != 9u8 && b0 != 13u8 && b0 != 10u8 && b0 != 239u8 {
+        return 0u64
+    }
     let i: u64 = 0u64
-    if n >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
+    if n >= 3u64 && b0 == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
         i = 3u64
     }
     while i < n {
         let b: u8 = bytes[i]
         if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
-            i += 1u64
+            i = i + 1u64
         } else {
             break
         }
@@ -174,32 +188,51 @@ priv fn skip_leading_ignorable(bytes: [u8]) -> u64 {
 }
 
 /// Parse an unsigned decimal integer strictly from `bytes[start..end]` with zero allocation.
+@inline
+@overflow(wrap)
 priv fn parse_u64_ascii_slice(bytes: [u8], start: u64, end: u64) -> Option<u64> {
     if start >= end || end > bytes.len() {
         return .None
     }
+    let len: u64 = end - start
     let acc: u64 = 0u64
-    for i in start..end {
-        let b: u8 = bytes[i]
-        if !is_ascii_digit(b) {
+    if len <= 19u64 {
+        let i: u64 = start
+        while i < end {
+            let d: u8 = bytes[i] - 48u8
+            if d > 9u8 {
+                return .None
+            }
+            acc = acc * 10u64 + d.to_u64()
+            i = i + 1u64
+        }
+        return .Some(acc)
+    }
+    let i: u64 = start
+    while i < end {
+        let d: u8 = bytes[i] - 48u8
+        if d > 9u8 {
             return .None
         }
-        let d: u64 = (b - 48u8).to_u64()
-        if acc > (std.u64.MAX - d) / 10u64 {
+        let du: u64 = d.to_u64()
+        if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && du > 5u64) {
             return .None
         }
-        acc = acc * 10u64 + d
+        acc = acc * 10u64 + du
+        i = i + 1u64
     }
     .Some(acc)
 }
 
 /// Parse an unsigned decimal integer strictly from a `str` with zero allocation.
+@inline
 priv fn parse_u64_strict(s: str) -> Option<u64> {
     let b: [u8] = s
     parse_u64_ascii_slice(b, 0u64, b.len())
 }
 
 /// Check whether `bytes[off..]` begins with the 3-byte ASCII tag `(b0, b1, b2)`.
+@inline
 priv fn starts_with_tag3(bytes: [u8], off: u64, b0: u8, b1: u8, b2: u8) -> bool {
     let n: u64 = bytes.len()
     if off + 3u64 > n { return false }

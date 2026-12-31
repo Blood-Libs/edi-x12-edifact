@@ -3,38 +3,71 @@
 namespace edi_x12_edifact
 
 /// A UN/EDIFACT data element (simple or composite), storing unescaped component strings.
-/// A simple data element holds a single entry in `components`.
-@derive(Eq, Show)
+/// A simple data element stores its value inline (`has_simple == true`) without allocating `components`.
+@derive(Show)
 pub struct EdifactDataElement {
     /// Component data elements split on unescaped component separator (`:`), already unescaped.
     pub components: Vec<str>,
+    /// Inline scalar value for simple single-component elements.
+    pub simple_value: str = "",
+    /// `true` when this element stores a single simple value inline in `simple_value`.
+    pub has_simple: bool = false,
+}
+
+impl Eq for EdifactDataElement {
+    fn eq(a: EdifactDataElement, b: EdifactDataElement) -> bool {
+        if a.has_simple && b.has_simple {
+            return a.simple_value == b.simple_value
+        }
+        if !a.has_simple && !b.has_simple {
+            return a.components == b.components
+        }
+        if a.has_simple {
+            return b.components.len() == 1u64 && (b.components.get_view(0u64) ?? "") == a.simple_value
+        }
+        a.components.len() == 1u64 && (a.components.get_view(0u64) ?? "") == b.simple_value
+    }
+}
+
+@inline
+priv fn edifact_element_simple_owned(move val: str) -> EdifactDataElement {
+    EdifactDataElement { components: Vec.new<str>(), simple_value: val, has_simple: true }
 }
 
 /// Construct a simple single-component `EdifactDataElement`.
+@inline
 pub fn EdifactDataElement.simple(val: str) -> EdifactDataElement {
-    let comps: Vec<str> = Vec.with_capacity<str>(1u64)
-    comps.push(val.clone())
-    EdifactDataElement { components: comps }
+    EdifactDataElement { components: Vec.new<str>(), simple_value: val.clone(), has_simple: true }
 }
 
 /// Construct a composite `EdifactDataElement` from `components`.
 pub fn EdifactDataElement.composite(move components: Vec<str>) -> EdifactDataElement {
-    EdifactDataElement { components }
+    EdifactDataElement { components, simple_value: "", has_simple: false }
 }
 
 /// Borrow the first component value of `el`, or `""` if empty.
+@inline
 pub fn EdifactDataElement.value(el: EdifactDataElement) -> view str {
+    if el.has_simple {
+        return el.simple_value
+    }
     el.components.get_view(0u64) ?? ""
 }
 
 /// Borrow the 0-based `idx` component of `el`.
+@inline
 pub fn EdifactDataElement.component(el: EdifactDataElement, idx: u64) -> Option<view str> {
+    if el.has_simple {
+        if idx == 0u64 { return .Some(el.simple_value) }
+        return .None
+    }
     el.components.get_view(idx)
 }
 
 /// Return `true` when `el` is a composite data element (`components.len() > 1`).
+@inline
 pub fn EdifactDataElement.is_composite(el: EdifactDataElement) -> bool {
-    el.components.len() > 1u64
+    !el.has_simple && el.components.len() > 1u64
 }
 
 /// A UN/EDIFACT segment (`TAG+elem1+comp1:comp2'`).
@@ -56,28 +89,32 @@ pub fn EdifactSegment.from_values(tag: str, values: Vec<str>) -> EdifactSegment 
     let elems: Vec<EdifactDataElement> = Vec.with_capacity<EdifactDataElement>(values.len())
     for i in 0u64..values.len() {
         if values.get_view(i) is .Some(v) {
-            elems.push(EdifactDataElement.simple(v.to_owned()))
+            elems.push(edifact_element_simple_owned(v.to_owned()))
         }
     }
     EdifactSegment { tag: tag.clone(), elements: elems }
 }
 
 /// Append a simple data element to `seg` in place.
+@inline
 pub fn EdifactSegment.push_value(mut seg: EdifactSegment, val: str) {
     seg.elements.push(EdifactDataElement.simple(val))
 }
 
 /// Append a composite data element to `seg` in place.
+@inline
 pub fn EdifactSegment.push_composite(mut seg: EdifactSegment, move components: Vec<str>) {
-    seg.elements.push(EdifactDataElement { components })
+    seg.elements.push(EdifactDataElement { components, simple_value: "", has_simple: false })
 }
 
 /// Append a structured `EdifactDataElement` to `seg` in place.
+@inline
 pub fn EdifactSegment.push_element(mut seg: EdifactSegment, move el: EdifactDataElement) {
     seg.elements.push(move el)
 }
 
 /// Borrow the 1-based data element at `pos` (e.g. `pos = 5` for `UNB.0020`).
+@inline
 pub fn EdifactSegment.element(seg: EdifactSegment, pos: u64) -> Option<view EdifactDataElement> {
     if pos == 0u64 {
         return .None
@@ -87,12 +124,13 @@ pub fn EdifactSegment.element(seg: EdifactSegment, pos: u64) -> Option<view Edif
 
 /// Borrow the 1-based component `comp_pos` of 1-based data element `pos`
 /// (e.g. `unh.component(2, 1)` for `UNH.S009.0065` Message Type `"ORDERS"`).
+@inline
 pub fn EdifactSegment.component(seg: EdifactSegment, pos: u64, comp_pos: u64) -> Option<view str> {
     if comp_pos == 0u64 {
         return .None
     }
     if seg.element(pos) is .Some(el) {
-        return el.components.get_view(comp_pos - 1u64)
+        return el.component(comp_pos - 1u64)
     }
     .None
 }
@@ -256,26 +294,32 @@ priv fn write_edifact_escaped(mut out: std.bytes.Bytes, text: str, delims: Edifa
 }
 
 /// Unescape a single UN/EDIFACT component slice `bytes[start..end]` according to ISO 9735 §7.2.
+/// Fast-path avoids intermediate `Bytes` allocation whenever no release char (`?`) appears in the slice.
 /// Fails with `.DanglingReleaseChar` if the slice ends with an odd trailing release character (`?`).
+@overflow(wrap)
 priv fn edifact_unescape_slice(bytes: [u8], start: u64, end: u64, delims: EdifactDelimiters) -> str fails { EdiError } {
     if start == end {
         return ""
     }
     let rel: u8 = delims.release
+    if rel == 32u8 || std.bytes.find_byte(bytes, start, end, rel) == end {
+        return slice_to_utf8_str(bytes, start, end)?
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
     let i: u64 = start
     while i < end {
-        let b: u8 = bytes[i]
-        if rel != 32u8 && b == rel {
-            if i + 1u64 >= end {
-                fail .DanglingReleaseChar { at: i }
-            }
-            out.push_byte(bytes[i + 1u64])
-            i += 2u64
-        } else {
-            out.push_byte(b)
-            i += 1u64
+        let next_rel: u64 = std.bytes.find_byte(bytes, i, end, rel)
+        if next_rel > i {
+            out.push_bytes(bytes[i..next_rel])
         }
+        if next_rel == end {
+            break
+        }
+        if next_rel + 1u64 >= end {
+            fail .DanglingReleaseChar { at: next_rel }
+        }
+        out.push_byte(bytes[next_rel + 1u64])
+        i = next_rel + 2u64
     }
     try {
         out.to_str()?
@@ -293,87 +337,145 @@ pub fn edifact_unescape(text: str, delims: EdifactDelimiters) -> str fails { Edi
 
 // --- UN/EDIFACT Parser ---
 
+@inline
 priv fn is_valid_edifact_tag(bytes: [u8], start: u64, end: u64) -> bool {
     if end - start != 3u64 {
         return false
     }
-    for i in start..end {
-        let b: u8 = bytes[i]
-        if !is_ascii_upper(b) && !is_ascii_digit(b) {
-            return false
-        }
-    }
-    true
+    let b0: u8 = bytes[start]
+    let b1: u8 = bytes[start + 1u64]
+    let b2: u8 = bytes[start + 2u64]
+    (is_ascii_upper(b0) || is_ascii_digit(b0))
+        && (is_ascii_upper(b1) || is_ascii_digit(b1))
+        && (is_ascii_upper(b2) || is_ascii_digit(b2))
 }
 
+@overflow(wrap)
+priv fn parse_edifact_element_fast(bytes: [u8], start: u64, end: u64, comp_sep: u8) -> EdifactDataElement fails { EdiError } {
+    let first: u64 = std.bytes.find_byte(bytes, start, end, comp_sep)
+    if first == end {
+        return edifact_element_simple_owned(slice_to_utf8_str(bytes, start, end)?)
+    }
+    let comps: Vec<str> = Vec.with_capacity<str>(4u64)
+    comps.push(slice_to_utf8_str(bytes, start, first)?)
+    let cur: u64 = first + 1u64
+    while true {
+        let next: u64 = std.bytes.find_byte(bytes, cur, end, comp_sep)
+        comps.push(slice_to_utf8_str(bytes, cur, next)?)
+        if next == end {
+            break
+        }
+        cur = next + 1u64
+    }
+    EdifactDataElement { components: comps, simple_value: "", has_simple: false }
+}
+
+@overflow(wrap)
 priv fn parse_edifact_element_slice(bytes: [u8], start: u64, end: u64, delims: EdifactDelimiters) -> EdifactDataElement fails { EdiError } {
-    let comps: Vec<str> = Vec.new<str>()
     let rel: u8 = delims.release
+    let comp_sep: u8 = delims.component
+    if rel == 32u8 || std.bytes.find_byte(bytes, start, end, rel) == end {
+        return parse_edifact_element_fast(bytes, start, end, comp_sep)?
+    }
+    let comps: Vec<str> = Vec.with_capacity<str>(2u64)
     let cur: u64 = start
     let i: u64 = start
     while i < end {
-        let b: u8 = bytes[i]
-        if rel != 32u8 && b == rel {
-            if i + 1u64 >= end {
-                fail .DanglingReleaseChar { at: i }
-            }
-            i += 2u64
-        } else if b == delims.component {
-            comps.push(edifact_unescape_slice(bytes, cur, i, delims)?)
-            i += 1u64
-            cur = i
-        } else {
-            i += 1u64
-        }
-    }
-    comps.push(edifact_unescape_slice(bytes, cur, end, delims)?)
-    EdifactDataElement { components: comps }
-}
-
-priv fn parse_edifact_segment_slice(bytes: [u8], start: u64, end: u64, delims: EdifactDelimiters) -> EdifactSegment fails { EdiError } {
-    // Segment tag is up to first unescaped element separator (or end if no elements).
-    // Segment tags themselves never contain release sequences; scan to first `delims.element`.
-    let rel: u8 = delims.release
-    let tag_end: u64 = end
-    let scan: u64 = start
-    while scan < end {
-        let b: u8 = bytes[scan]
-        if rel != 32u8 && b == rel {
-            fail .InvalidSegmentId { at: start }
-        }
-        if b == delims.element {
-            tag_end = scan
+        let hit: u64 = std.bytes.find_byte2(bytes, i, end, comp_sep, rel)
+        if hit == end {
             break
         }
-        scan += 1u64
+        if bytes[hit] == rel {
+            if hit + 1u64 >= end {
+                fail .DanglingReleaseChar { at: hit }
+            }
+            i = hit + 2u64
+        } else {
+            comps.push(edifact_unescape_slice(bytes, cur, hit, delims)?)
+            i = hit + 1u64
+            cur = i
+        }
+    }
+    if comps.is_empty() {
+        return edifact_element_simple_owned(edifact_unescape_slice(bytes, cur, end, delims)?)
+    }
+    comps.push(edifact_unescape_slice(bytes, cur, end, delims)?)
+    EdifactDataElement { components: comps, simple_value: "", has_simple: false }
+}
+
+@overflow(wrap)
+priv fn parse_edifact_segment_slice(bytes: [u8], start: u64, end: u64, delims: EdifactDelimiters) -> EdifactSegment fails { EdiError } {
+    let rel: u8 = delims.release
+    let elem_sep: u8 = delims.element
+    let rem: u64 = end - start
+    let tag_end: u64 = end
+    if rem >= 3u64 && (rem == 3u64 || bytes[start + 3u64] == elem_sep) {
+        tag_end = start + 3u64
+    } else {
+        let scan: u64 = start
+        while scan < end {
+            let b: u8 = bytes[scan]
+            if rel != 32u8 && b == rel {
+                fail .InvalidSegmentId { at: start }
+            }
+            if b == elem_sep {
+                tag_end = scan
+                break
+            }
+            scan = scan + 1u64
+        }
     }
     if !is_valid_edifact_tag(bytes, start, tag_end) {
         fail .InvalidSegmentId { at: start }
     }
     let tag: str = slice_to_utf8_str(bytes, start, tag_end)?
-    let elements: Vec<EdifactDataElement> = Vec.new<EdifactDataElement>()
-
-    if tag_end < end {
-        let cur: u64 = tag_end + 1u64
-        let i: u64 = cur
-        while i < end {
-            let b: u8 = bytes[i]
-            if rel != 32u8 && b == rel {
-                if i + 1u64 >= end {
-                    fail .DanglingReleaseChar { at: i }
-                }
-                i += 2u64
-            } else if b == delims.element {
-                elements.push(parse_edifact_element_slice(bytes, cur, i, delims)?)
-                i += 1u64
-                cur = i
-            } else {
-                i += 1u64
-            }
-        }
-        elements.push(parse_edifact_element_slice(bytes, cur, end, delims)?)
+    if tag_end >= end {
+        return EdifactSegment { tag, elements: Vec.new<EdifactDataElement>() }
     }
 
+    let cur: u64 = tag_end + 1u64
+    let elements: Vec<EdifactDataElement> = Vec.with_capacity<EdifactDataElement>(6u64)
+
+    // Fast path: no release char '?' anywhere in the segment body -> SIMD find_byte scan!
+    if rel == 32u8 || std.bytes.find_byte(bytes, cur, end, rel) == end {
+        let comp_sep: u8 = delims.component
+        let has_comp: bool = std.bytes.find_byte(bytes, cur, end, comp_sep) < end
+        if !has_comp {
+            while true {
+                let next: u64 = std.bytes.find_byte(bytes, cur, end, elem_sep)
+                elements.push(edifact_element_simple_owned(slice_to_utf8_str(bytes, cur, next)?))
+                if next == end { break }
+                cur = next + 1u64
+            }
+        } else {
+            while true {
+                let next: u64 = std.bytes.find_byte(bytes, cur, end, elem_sep)
+                elements.push(parse_edifact_element_fast(bytes, cur, next, comp_sep)?)
+                if next == end { break }
+                cur = next + 1u64
+            }
+        }
+        return EdifactSegment { tag, elements }
+    }
+
+    let i: u64 = cur
+    while i < end {
+        let hit: u64 = std.bytes.find_byte2(bytes, i, end, elem_sep, rel)
+        if hit == end {
+            break
+        }
+        if bytes[hit] == rel {
+            if hit + 1u64 >= end {
+                fail .DanglingReleaseChar { at: hit }
+            }
+            i = hit + 2u64
+        } else {
+            elements.push(parse_edifact_element_slice(bytes, cur, hit, delims)?)
+            i = hit + 1u64
+            cur = i
+        }
+    }
+    elements.push(parse_edifact_element_slice(bytes, cur, end, delims)?)
     EdifactSegment { tag, elements }
 }
 
@@ -399,23 +501,33 @@ priv fn skip_edifact_breaks(bytes: [u8], start: u64, seg_term: u8) -> u64 {
 }
 
 /// Find the next unescaped `delims.segment` terminator starting at `seg_start`.
-/// Accurately handles ISO 9735 §7.2 release parity: `?'` is literal, `??'` IS a terminator, `???'` is literal.
+/// Uses SIMD `find_byte`/`find_byte2` and accurately handles ISO 9735 §7.2 release parity:
+/// `?'` is literal, `??'` IS a terminator, `???'` is literal.
+@overflow(wrap)
 priv fn find_edifact_segment_end(bytes: [u8], seg_start: u64, delims: EdifactDelimiters) -> u64 fails { EdiError } {
     let n: u64 = bytes.len()
     let rel: u8 = delims.release
+    let seg_term: u8 = delims.segment
+    if rel == 32u8 {
+        let hit: u64 = std.bytes.find_byte(bytes, seg_start, n, seg_term)
+        if hit == n {
+            fail .UnterminatedSegment { at: seg_start }
+        }
+        return hit
+    }
     let i: u64 = seg_start
     while i < n {
-        let b: u8 = bytes[i]
-        if rel != 32u8 && b == rel {
-            if i + 1u64 >= n {
-                fail .DanglingReleaseChar { at: i }
-            }
-            i += 2u64
-        } else if b == delims.segment {
-            return i
-        } else {
-            i += 1u64
+        let hit: u64 = std.bytes.find_byte2(bytes, i, n, seg_term, rel)
+        if hit == n {
+            fail .UnterminatedSegment { at: seg_start }
         }
+        if bytes[hit] == seg_term {
+            return hit
+        }
+        if hit + 1u64 >= n {
+            fail .DanglingReleaseChar { at: hit }
+        }
+        i = hit + 2u64
     }
     fail .UnterminatedSegment { at: seg_start }
 }
@@ -808,11 +920,125 @@ pub fn collect_edifact_issues(interchange: EdifactInterchange) -> Vec<Validation
 
 /// Validate all ISO 9735 UN/EDIFACT envelope invariants (`UNB.0020 == UNZ.0020`, `UNG.0048 == UNE.0048`,
 /// `UNH.0062 == UNT.0062`, `UNT.0074`, `UNE.0060`, `UNZ.0036`, and grouping rules).
-/// Fails with the first detected `EdiError`.
+/// Fails with the first detected `EdiError` without allocating any `ValidationIssue` buffer.
+@overflow(wrap)
+priv fn validate_edifact_message_fast(msg: EdifactMessage, msg_idx: u64) fails { EdiError } {
+    if msg.unh.tag != "UNH" || msg.unt.tag != "UNT" {
+        fail .MissingEnvelopeSegment { scope: .EdifactMessage, at: msg_idx }
+    }
+    let unh_ref: view str = msg.unh.component(1u64, 1u64) ?? ""
+    if unh_ref.is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactMessage, position: 1u8 }
+    }
+    if (msg.unh.component(2u64, 1u64) ?? "").is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactMessage, position: 2u8 }
+    }
+    let cnt_s: view str = msg.unt.component(1u64, 1u64) ?? ""
+    if cnt_s.is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactMessage, position: 1u8 }
+    }
+    let .Some(declared) = parse_u64_strict(cnt_s) else {
+        fail .InvalidCountField { scope: .EdifactMessage, index: msg_idx }
+    }
+    let actual: u64 = msg.segments.len() + 2u64
+    if declared != actual {
+        fail .CountMismatch { scope: .EdifactMessage, index: msg_idx, declared, actual }
+    }
+    let unt_ref: view str = msg.unt.component(2u64, 1u64) ?? ""
+    if unt_ref.is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactMessage, position: 2u8 }
+    }
+    if unh_ref != unt_ref {
+        fail .ControlNumberMismatch { scope: .EdifactMessage, index: msg_idx }
+    }
+}
+
+@overflow(wrap)
 pub fn validate_edifact(interchange: EdifactInterchange) fails { EdiError } {
-    let issues: Vec<ValidationIssue> = collect_edifact_issues(interchange)
-    if issues.get_view(0u64) is .Some(first) {
-        fail first.error
+    if !validate_edifact_delims(interchange.delimiters) {
+        fail .InvalidUna { at: 0u64 }
+    }
+    if interchange.unb.tag != "UNB" || interchange.unz.tag != "UNZ" {
+        fail .MissingEnvelopeSegment { scope: .EdifactInterchange, at: 0u64 }
+    }
+    if !interchange.groups.is_empty() && !interchange.messages.is_empty() {
+        fail .MixedEdifactGrouping
+    }
+    if (interchange.unb.component(1u64, 1u64) ?? "").is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactInterchange, position: 1u8 }
+    }
+    let unb_ref: view str = interchange.unb.component(5u64, 1u64) ?? ""
+    if unb_ref.is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactInterchange, position: 5u8 }
+    }
+    let top_level_count: u64 = if !interchange.groups.is_empty() {
+        interchange.groups.len()
+    } else {
+        interchange.messages.len()
+    }
+    let unz_cnt: view str = interchange.unz.component(1u64, 1u64) ?? ""
+    if unz_cnt.is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactInterchange, position: 1u8 }
+    }
+    let .Some(unz_decl) = parse_u64_strict(unz_cnt) else {
+        fail .InvalidCountField { scope: .EdifactInterchange, index: 0u64 }
+    }
+    if unz_decl != top_level_count {
+        fail .CountMismatch { scope: .EdifactInterchange, index: 0u64, declared: unz_decl, actual: top_level_count }
+    }
+    let unz_ref: view str = interchange.unz.component(2u64, 1u64) ?? ""
+    if unz_ref.is_empty() {
+        fail .MissingRequiredElement { scope: .EdifactInterchange, position: 2u8 }
+    }
+    if unb_ref != unz_ref {
+        fail .ControlNumberMismatch { scope: .EdifactInterchange, index: 0u64 }
+    }
+
+    let gi: u64 = 0u64
+    while gi < interchange.groups.len() {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            if g.ung.tag != "UNG" || g.une.tag != "UNE" {
+                fail .MissingEnvelopeSegment { scope: .EdifactGroup, at: gi }
+            }
+            let ung_ref: view str = g.ung.component(5u64, 1u64) ?? ""
+            if ung_ref.is_empty() {
+                fail .MissingRequiredElement { scope: .EdifactGroup, position: 5u8 }
+            }
+            let une_cnt: view str = g.une.component(1u64, 1u64) ?? ""
+            if une_cnt.is_empty() {
+                fail .MissingRequiredElement { scope: .EdifactGroup, position: 1u8 }
+            }
+            let .Some(une_decl) = parse_u64_strict(une_cnt) else {
+                fail .InvalidCountField { scope: .EdifactGroup, index: gi }
+            }
+            let n_msgs: u64 = g.messages.len()
+            if une_decl != n_msgs {
+                fail .CountMismatch { scope: .EdifactGroup, index: gi, declared: une_decl, actual: n_msgs }
+            }
+            let une_ref: view str = g.une.component(2u64, 1u64) ?? ""
+            if une_ref.is_empty() {
+                fail .MissingRequiredElement { scope: .EdifactGroup, position: 2u8 }
+            }
+            if ung_ref != une_ref {
+                fail .ControlNumberMismatch { scope: .EdifactGroup, index: gi }
+            }
+            let mi: u64 = 0u64
+            while mi < n_msgs {
+                if g.messages.get_view(mi) is .Some(msg) {
+                    validate_edifact_message_fast(msg, mi)?
+                }
+                mi = mi + 1u64
+            }
+        }
+        gi = gi + 1u64
+    }
+
+    let mi: u64 = 0u64
+    while mi < interchange.messages.len() {
+        if interchange.messages.get_view(mi) is .Some(msg) {
+            validate_edifact_message_fast(msg, mi)?
+        }
+        mi = mi + 1u64
     }
 }
 
@@ -869,12 +1095,16 @@ priv fn write_edifact_segment(mut out: std.bytes.Bytes, seg: EdifactSegment, d: 
     for i in 0u64..seg.elements.len() {
         out.push_byte(d.element)
         if seg.elements.get_view(i) is .Some(el) {
-            for ci in 0u64..el.components.len() {
-                if ci > 0u64 {
-                    out.push_byte(d.component)
-                }
-                if el.components.get_view(ci) is .Some(c) {
-                    write_edifact_escaped(mut out, c, d)
+            if el.has_simple {
+                write_edifact_escaped(mut out, el.simple_value, d)
+            } else {
+                for ci in 0u64..el.components.len() {
+                    if ci > 0u64 {
+                        out.push_byte(d.component)
+                    }
+                    if el.components.get_view(ci) is .Some(c) {
+                        write_edifact_escaped(mut out, c, d)
+                    }
                 }
             }
         }

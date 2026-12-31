@@ -4,6 +4,21 @@ All notable changes to `edi_x12_edifact` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Zero-Allocation Inline Simple Elements (`x12.blood`, `edifact.blood`, `json.blood`):**
+  - Added inline scalar storage (`simple_value` / `has_simple`) to `X12Element` and `EdifactDataElement` (with backward-compatible defaults and logical `Eq`), eliminating nested `Vec<X12Composite>` and `Vec<str>` heap allocations on every simple element (~10× fewer heap allocations on real X12 workloads).
+  - Eliminated redundant `.clone()` in `X12Segment.from_values`, `EdifactSegment.from_values`, and `ISA` parsing via owned-move constructors.
+- **SIMD Delimiter Scanning & Single-Pass Validated UTF-8 (`x12.blood`, `edifact.blood`, `detect.blood`):**
+  - Upgraded X12 parsing to validate UTF-8 once per interchange/stream (`std.bytes.to_str`) with lossless per-slice fallback on invalid UTF-8, avoiding per-field UTF-8 rescanning and `try/catch` overhead.
+  - Added `u8x32` + `u8x16` SIMD bitmask-draining element splitter (`std.simd.u8x32` / `u8x16` + `trailing_zeros`) and interchange-level composite/repetition lookahead (`next_complex`) using `std.bytes.find_byte` / `find_byte2`.
+  - Replaced scalar segment-ID / envelope-tag string comparisons with O(1) direct byte dispatch (`find_x12_id_end`, `classify_x12_tag`) and pre-sized segment/transaction/group `Vec` capacities.
+  - Added SIMD `find_byte` / `find_byte2` fast-path without release character (`?`) in UN/EDIFACT segment/element scanning and unescaping.
+- **Fail-Early Validators & Division-Free Integer Parsing (`x12.blood`, `edifact.blood`, `detect.blood`):**
+  - Rewrote `validate_x12` and `validate_edifact` to fail early without allocating `Vec<ValidationIssue>` or formatting error strings on valid interchanges.
+  - Replaced per-digit 64-bit division overflow checks in `parse_u64_ascii_slice` with constant-bound fast path (`<= 19` digits).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

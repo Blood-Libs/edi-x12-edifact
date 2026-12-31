@@ -24,34 +24,92 @@ pub fn X12Composite.from_components(move components: Vec<str>) -> X12Composite {
 
 /// An X12 data element supporting simple values, composite sub-elements (`:`),
 /// and repeating element occurrences (`^` in ASC X12 00402+/00501).
-@derive(Eq, Show)
+@derive(Show)
 pub struct X12Element {
     /// Repetition occurrences split on the repetition separator (`^` when active).
-    /// Non-repeating elements contain a single `X12Composite`.
+    /// Populated for composite (`:`) and repeating (`^`) elements; empty when stored inline
+    /// in `simple_value` (`has_simple == true`) to avoid per-element heap allocations.
     pub repetitions: Vec<X12Composite>,
+    /// Inline scalar value for simple non-composite, non-repeating elements.
+    pub simple_value: str = "",
+    /// `true` when this element stores a single simple value inline in `simple_value`.
+    pub has_simple: bool = false,
+}
+
+impl Eq for X12Element {
+    fn eq(a: X12Element, b: X12Element) -> bool {
+        if a.has_simple && b.has_simple {
+            return a.simple_value == b.simple_value
+        }
+        if !a.has_simple && !b.has_simple {
+            return a.repetitions == b.repetitions
+        }
+        if a.has_simple {
+            if b.repetitions.len() != 1u64 {
+                return false
+            }
+            if b.repetitions.get_view(0u64) is .Some(rep) {
+                if rep.components.len() != 1u64 {
+                    return false
+                }
+                if rep.components.get_view(0u64) is .Some(c) {
+                    return c == a.simple_value
+                }
+            }
+            return false
+        }
+        if a.repetitions.len() != 1u64 {
+            return false
+        }
+        if a.repetitions.get_view(0u64) is .Some(rep) {
+            if rep.components.len() != 1u64 {
+                return false
+            }
+            if rep.components.get_view(0u64) is .Some(c) {
+                return c == b.simple_value
+            }
+        }
+        false
+    }
+}
+
+@inline
+priv fn x12_element_simple_owned(move val: str) -> X12Element {
+    X12Element {
+        repetitions: Vec.new<X12Composite>(),
+        simple_value: val,
+        has_simple: true,
+    }
 }
 
 /// Construct a simple non-composite, non-repeating `X12Element`.
+@inline
 pub fn X12Element.simple(val: str) -> X12Element {
-    let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
-    reps.push(X12Composite.simple(val))
-    X12Element { repetitions: reps }
+    X12Element {
+        repetitions: Vec.new<X12Composite>(),
+        simple_value: val.clone(),
+        has_simple: true,
+    }
 }
 
 /// Construct a single-occurrence composite `X12Element` (e.g. `HC:99213:25`).
 pub fn X12Element.composite(move components: Vec<str>) -> X12Element {
     let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
     reps.push(X12Composite { components })
-    X12Element { repetitions: reps }
+    X12Element { repetitions: reps, simple_value: "", has_simple: false }
 }
 
 /// Construct a repeating `X12Element` (e.g. `ABK:E119^ABF:I10`).
 pub fn X12Element.repeated(move repetitions: Vec<X12Composite>) -> X12Element {
-    X12Element { repetitions }
+    X12Element { repetitions, simple_value: "", has_simple: false }
 }
 
 /// Borrow the primary value (first repetition, first component) of `el`, or `""` if empty.
+@inline(always)
 pub fn X12Element.value(el: X12Element) -> view str {
+    if el.has_simple {
+        return el.simple_value
+    }
     if el.repetitions.get_view(0u64) is .Some(rep) {
         if rep.components.get_view(0u64) is .Some(comp) {
             return comp
@@ -61,7 +119,14 @@ pub fn X12Element.value(el: X12Element) -> view str {
 }
 
 /// Borrow the `comp_idx` (0-based) component of the first repetition occurrence.
+@inline
 pub fn X12Element.component(el: X12Element, comp_idx: u64) -> Option<view str> {
+    if el.has_simple {
+        if comp_idx == 0u64 {
+            return .Some(el.simple_value)
+        }
+        return .None
+    }
     if el.repetitions.get_view(0u64) is .Some(rep) {
         return rep.components.get_view(comp_idx)
     }
@@ -69,7 +134,14 @@ pub fn X12Element.component(el: X12Element, comp_idx: u64) -> Option<view str> {
 }
 
 /// Borrow the `comp_idx` (0-based) component of the `rep_idx` (0-based) repetition occurrence.
+@inline
 pub fn X12Element.repetition_component(el: X12Element, rep_idx: u64, comp_idx: u64) -> Option<view str> {
+    if el.has_simple {
+        if rep_idx == 0u64 && comp_idx == 0u64 {
+            return .Some(el.simple_value)
+        }
+        return .None
+    }
     if el.repetitions.get_view(rep_idx) is .Some(rep) {
         return rep.components.get_view(comp_idx)
     }
@@ -77,12 +149,17 @@ pub fn X12Element.repetition_component(el: X12Element, rep_idx: u64, comp_idx: u
 }
 
 /// Return `true` when `el` has more than one repetition occurrence.
+@inline(always)
 pub fn X12Element.is_repeated(el: X12Element) -> bool {
-    el.repetitions.len() > 1u64
+    !el.has_simple && el.repetitions.len() > 1u64
 }
 
 /// Return `true` when any repetition in `el` contains more than one composite sub-element.
+@inline(always)
 pub fn X12Element.is_composite(el: X12Element) -> bool {
+    if el.has_simple {
+        return false
+    }
     for i in 0u64..el.repetitions.len() {
         if el.repetitions.get_view(i) is .Some(rep) {
             if rep.components.len() > 1u64 {
@@ -95,6 +172,10 @@ pub fn X12Element.is_composite(el: X12Element) -> bool {
 
 /// Write `el` into `out` using `delims`.
 priv fn write_x12_element(mut out: std.bytes.Bytes, el: X12Element, delims: X12Delimiters) {
+    if el.has_simple {
+        out.push_str(el.simple_value)
+        return
+    }
     let rep_byte: u8 = match delims.repetition {
         .Some(r) => r,
         .None => delims.isa11_byte,
@@ -118,6 +199,9 @@ priv fn write_x12_element(mut out: std.bytes.Bytes, el: X12Element, delims: X12D
 
 /// Format an `X12Element` using `delims`.
 pub fn X12Element.format(el: X12Element, delims: X12Delimiters) -> str {
+    if el.has_simple {
+        return el.simple_value.clone()
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
     write_x12_element(mut out, el, delims)
     out.to_str() ?? ""
@@ -142,23 +226,26 @@ pub fn X12Segment.from_values(id: str, values: Vec<str>) -> X12Segment {
     let elems: Vec<X12Element> = Vec.with_capacity<X12Element>(values.len())
     for i in 0u64..values.len() {
         if values.get_view(i) is .Some(v) {
-            elems.push(X12Element.simple(v.to_owned()))
+            elems.push(x12_element_simple_owned(v.to_owned()))
         }
     }
     X12Segment { id: id.clone(), elements: elems }
 }
 
 /// Append a simple string element to `seg` in place.
+@inline
 pub fn X12Segment.push_value(mut seg: X12Segment, val: str) {
     seg.elements.push(X12Element.simple(val))
 }
 
 /// Append a structured `X12Element` to `seg` in place.
+@inline
 pub fn X12Segment.push_element(mut seg: X12Segment, move el: X12Element) {
     seg.elements.push(move el)
 }
 
 /// Borrow the 1-based element at `pos` (e.g. `pos = 1` for `ST01`, `pos = 13` for `ISA13`).
+@inline
 pub fn X12Segment.element(seg: X12Segment, pos: u64) -> Option<view X12Element> {
     if pos == 0u64 {
         return .None
@@ -167,6 +254,7 @@ pub fn X12Segment.element(seg: X12Segment, pos: u64) -> Option<view X12Element> 
 }
 
 /// Borrow the primary string value of 1-based element `pos` (e.g. `seg.field_str(2)` for `ST02`).
+@inline
 pub fn X12Segment.field_str(seg: X12Segment, pos: u64) -> Option<view str> {
     if seg.element(pos) is .Some(el) {
         return .Some(el.value())
@@ -175,6 +263,7 @@ pub fn X12Segment.field_str(seg: X12Segment, pos: u64) -> Option<view str> {
 }
 
 /// Borrow the 1-based sub-element `comp_pos` of 1-based element `pos` (e.g. `sv1.component_str(1, 2)` for `SV101-02`).
+@inline
 pub fn X12Segment.component_str(seg: X12Segment, pos: u64, comp_pos: u64) -> Option<view str> {
     if comp_pos == 0u64 {
         return .None
@@ -197,11 +286,13 @@ pub struct X12Transaction {
 }
 
 /// Transaction Set Identifier Code (`ST01`, e.g. `"850"`, `"810"`, `"856"`, `"837"`, `"835"`, `"997"`).
+@inline
 pub fn X12Transaction.transaction_set_id(tx: X12Transaction) -> view str {
     tx.st.field_str(1u64) ?? ""
 }
 
 /// Transaction Set Control Number (`ST02`).
+@inline
 pub fn X12Transaction.control_number(tx: X12Transaction) -> view str {
     tx.st.field_str(2u64) ?? ""
 }
@@ -246,16 +337,19 @@ pub struct X12FunctionalGroup {
 }
 
 /// Functional Identifier Code (`GS01`, e.g. `"PO"`, `"IN"`, `"SH"`, `"HC"`, `"HP"`, `"FA"`).
+@inline
 pub fn X12FunctionalGroup.functional_id_code(g: X12FunctionalGroup) -> view str {
     g.gs.field_str(1u64) ?? ""
 }
 
 /// Group Control Number (`GS06`).
+@inline
 pub fn X12FunctionalGroup.control_number(g: X12FunctionalGroup) -> view str {
     g.gs.field_str(6u64) ?? ""
 }
 
 /// Version / Release / Industry Identifier Code (`GS08`, e.g. `"004010"`, `"005010X222A1"`).
+@inline
 pub fn X12FunctionalGroup.version_release(g: X12FunctionalGroup) -> view str {
     g.gs.field_str(8u64) ?? ""
 }
@@ -274,21 +368,25 @@ pub struct X12Interchange {
 }
 
 /// Interchange Sender ID (`ISA06`, 15 characters).
+@inline
 pub fn X12Interchange.sender_id(ic: X12Interchange) -> view str {
     ic.isa.field_str(6u64) ?? ""
 }
 
 /// Interchange Receiver ID (`ISA08`, 15 characters).
+@inline
 pub fn X12Interchange.receiver_id(ic: X12Interchange) -> view str {
     ic.isa.field_str(8u64) ?? ""
 }
 
 /// Interchange Control Version Number (`ISA12`, e.g. `"00401"`, `"00501"`).
+@inline
 pub fn X12Interchange.version(ic: X12Interchange) -> view str {
     ic.isa.field_str(12u64) ?? ""
 }
 
 /// Interchange Control Number (`ISA13`, 9 digits).
+@inline
 pub fn X12Interchange.control_number(ic: X12Interchange) -> view str {
     ic.isa.field_str(13u64) ?? ""
 }
@@ -318,129 +416,278 @@ pub fn x12_transaction_name(id: str) -> Option<str> {
 
 // --- ASC X12 Parser ---
 
-priv fn is_valid_x12_segment_id(bytes: [u8], start: u64, end: u64) -> bool {
-    let len: u64 = end - start
-    if len < 2u64 || len > 3u64 {
-        return false
-    }
-    for i in start..end {
-        let b: u8 = bytes[i]
-        if !is_ascii_upper(b) && !is_ascii_digit(b) {
-            return false
-        }
-    }
-    true
+@inline
+priv fn is_x12_id_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
 }
 
-priv fn parse_x12_composite_slice(bytes: [u8], start: u64, end: u64, comp_sep: u8) -> X12Composite fails { EdiError } {
-    let comps: Vec<str> = Vec.new<str>()
-    let cur: u64 = start
-    for i in start..end {
-        if bytes[i] == comp_sep {
-            comps.push(slice_to_utf8_str(bytes, cur, i)?)
-            cur = i + 1u64
-        }
+@inline
+@overflow(wrap)
+priv fn parse_x12_composite_utf8(src: str, b: [u8], start: u64, end: u64, comp_sep: u8) -> X12Composite {
+    let first: u64 = std.bytes.find_byte(b, start, end, comp_sep)
+    if first == end {
+        let comps: Vec<str> = Vec.with_capacity<str>(1u64)
+        comps.push(if start == end { "" } else { src[start..end].clone() })
+        return X12Composite { components: comps }
     }
-    comps.push(slice_to_utf8_str(bytes, cur, end)?)
+    let comps: Vec<str> = Vec.with_capacity<str>(4u64)
+    comps.push(if start == first { "" } else { src[start..first].clone() })
+    let cur: u64 = first + 1u64
+    while true {
+        let next: u64 = std.bytes.find_byte(b, cur, end, comp_sep)
+        comps.push(if cur == next { "" } else { src[cur..next].clone() })
+        if next == end {
+            break
+        }
+        cur = next + 1u64
+    }
     X12Composite { components: comps }
 }
 
-priv fn parse_x12_element_slice(bytes: [u8], start: u64, end: u64, delims: X12Delimiters) -> X12Element fails { EdiError } {
-    let reps: Vec<X12Composite> = Vec.new<X12Composite>()
+@overflow(wrap)
+priv fn parse_x12_element_utf8(src: str, b: [u8], start: u64, end: u64, delims: X12Delimiters) -> X12Element {
+    if start == end {
+        return x12_element_simple_owned("")
+    }
     match delims.repetition {
         .Some(rep_sep) => {
-            let cur: u64 = start
-            for i in start..end {
-                if bytes[i] == rep_sep {
-                    reps.push(parse_x12_composite_slice(bytes, cur, i, delims.component)?)
-                    cur = i + 1u64
+            let first_rep: u64 = std.bytes.find_byte(b, start, end, rep_sep)
+            if first_rep == end {
+                let first_comp: u64 = std.bytes.find_byte(b, start, end, delims.component)
+                if first_comp == end {
+                    return x12_element_simple_owned(src[start..end].clone())
                 }
+                let comps: Vec<str> = Vec.with_capacity<str>(4u64)
+                comps.push(if start == first_comp { "" } else { src[start..first_comp].clone() })
+                let cur: u64 = first_comp + 1u64
+                while true {
+                    let next: u64 = std.bytes.find_byte(b, cur, end, delims.component)
+                    comps.push(if cur == next { "" } else { src[cur..next].clone() })
+                    if next == end { break }
+                    cur = next + 1u64
+                }
+                let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
+                reps.push(X12Composite { components: comps })
+                return X12Element { repetitions: reps, simple_value: "", has_simple: false }
             }
-            reps.push(parse_x12_composite_slice(bytes, cur, end, delims.component)?)
+            let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(4u64)
+            reps.push(parse_x12_composite_utf8(src, b, start, first_rep, delims.component))
+            let cur: u64 = first_rep + 1u64
+            while true {
+                let next: u64 = std.bytes.find_byte(b, cur, end, rep_sep)
+                reps.push(parse_x12_composite_utf8(src, b, cur, next, delims.component))
+                if next == end { break }
+                cur = next + 1u64
+            }
+            X12Element { repetitions: reps, simple_value: "", has_simple: false }
         },
         .None => {
-            reps.push(parse_x12_composite_slice(bytes, start, end, delims.component)?)
+            let first_comp: u64 = std.bytes.find_byte(b, start, end, delims.component)
+            if first_comp == end {
+                return x12_element_simple_owned(src[start..end].clone())
+            }
+            let comps: Vec<str> = Vec.with_capacity<str>(4u64)
+            comps.push(if start == first_comp { "" } else { src[start..first_comp].clone() })
+            let cur: u64 = first_comp + 1u64
+            while true {
+                let next: u64 = std.bytes.find_byte(b, cur, end, delims.component)
+                comps.push(if cur == next { "" } else { src[cur..next].clone() })
+                if next == end { break }
+                cur = next + 1u64
+            }
+            let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
+            reps.push(X12Composite { components: comps })
+            X12Element { repetitions: reps, simple_value: "", has_simple: false }
         },
     }
-    X12Element { repetitions: reps }
 }
 
-priv fn parse_x12_segment_slice(bytes: [u8], start: u64, end: u64, delims: X12Delimiters) -> X12Segment fails { EdiError } {
-    // Locate first element separator (or end of segment if zero elements).
-    let id_end: u64 = end
-    for i in start..end {
-        if bytes[i] == delims.element {
-            id_end = i
+@inline
+@overflow(wrap)
+priv fn estimate_x12_elem_cap(body_len: u64) -> u64 {
+    if body_len > 36u64 {
+        10u64
+    } else if body_len > 16u64 {
+        6u64
+    } else {
+        4u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_x12_segment_simple_utf8(
+    src: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    id_end: u64,
+    elem_sep: u8,
+    sep_v32: simd<u8, 32>,
+    sep_v16: simd<u8, 16>,
+) -> X12Segment {
+    let id: str = src[start..id_end].clone()
+    if id_end >= end {
+        return X12Segment { id, elements: Vec.new<X12Element>() }
+    }
+    let cur: u64 = id_end + 1u64
+    let elements: Vec<X12Element> = Vec.with_capacity<X12Element>(estimate_x12_elem_cap(end - cur))
+    let scan: u64 = cur
+    while scan + 32u64 <= end {
+        let mask: u32 = (std.simd.u8x32.load(b, scan) == sep_v32).bitmask()
+        while mask != 0u32 {
+            let sep_pos: u64 = scan + mask.trailing_zeros().to_u64()
+            let val: str = if cur == sep_pos { "" } else { src[cur..sep_pos].clone() }
+            elements.push(x12_element_simple_owned(move val))
+            cur = sep_pos + 1u64
+            mask = mask & (mask - 1u32)
+        }
+        scan = scan + 32u64
+    }
+    if scan + 16u64 <= end {
+        let mask: u32 = (std.simd.u8x16.load(b, scan) == sep_v16).bitmask()
+        while mask != 0u32 {
+            let sep_pos: u64 = scan + mask.trailing_zeros().to_u64()
+            let val: str = if cur == sep_pos { "" } else { src[cur..sep_pos].clone() }
+            elements.push(x12_element_simple_owned(move val))
+            cur = sep_pos + 1u64
+            mask = mask & (mask - 1u32)
+        }
+        scan = scan + 16u64
+    }
+    while scan < end {
+        if b[scan] == elem_sep {
+            let val: str = if cur == scan { "" } else { src[cur..scan].clone() }
+            elements.push(x12_element_simple_owned(move val))
+            cur = scan + 1u64
+        }
+        scan = scan + 1u64
+    }
+    let last_val: str = if cur == end { "" } else { src[cur..end].clone() }
+    elements.push(x12_element_simple_owned(move last_val))
+    X12Segment { id, elements }
+}
+
+@overflow(wrap)
+priv fn parse_x12_segment_complex_utf8(src: str, b: [u8], start: u64, end: u64, id_end: u64, delims: X12Delimiters) -> X12Segment {
+    let id: str = src[start..id_end].clone()
+    if id_end >= end {
+        return X12Segment { id, elements: Vec.new<X12Element>() }
+    }
+    let elem_sep: u8 = delims.element
+    let cur: u64 = id_end + 1u64
+    let elements: Vec<X12Element> = Vec.with_capacity<X12Element>(estimate_x12_elem_cap(end - cur))
+    while true {
+        let next: u64 = std.bytes.find_byte(b, cur, end, elem_sep)
+        elements.push(parse_x12_element_utf8(src, b, cur, next, delims))
+        if next == end {
             break
         }
-    }
-    if !is_valid_x12_segment_id(bytes, start, id_end) {
-        fail .InvalidSegmentId { at: start }
-    }
-    let id: str = slice_to_utf8_str(bytes, start, id_end)?
-    let elements: Vec<X12Element> = Vec.new<X12Element>()
-    if id_end < end {
-        let cur: u64 = id_end + 1u64
-        for i in cur..end {
-            if bytes[i] == delims.element {
-                elements.push(parse_x12_element_slice(bytes, cur, i, delims)?)
-                cur = i + 1u64
-            }
-        }
-        elements.push(parse_x12_element_slice(bytes, cur, end, delims)?)
+        cur = next + 1u64
     }
     X12Segment { id, elements }
 }
 
-priv fn parse_x12_isa_segment(bytes: [u8], off: u64) -> X12Segment fails { EdiError } {
-    // ISA has exactly 16 fixed-width atomic elements; ISA11 and ISA16 are NOT split on delimiters.
+@inline
+@overflow(wrap)
+priv fn find_next_x12_complex(b: [u8], from: u64, n: u64, delims: X12Delimiters) -> u64 {
+    match delims.repetition {
+        .Some(rep_sep) => std.bytes.find_byte2(b, from, n, delims.component, rep_sep),
+        .None => std.bytes.find_byte(b, from, n, delims.component),
+    }
+}
+
+@overflow(wrap)
+priv fn parse_x12_isa_utf8(src: str, b: [u8], off: u64) -> X12Segment fails { EdiError } {
     let elements: Vec<X12Element> = Vec.with_capacity<X12Element>(16u64)
-    for i in 0u64..16u64 {
+    if std.bytes.is_ascii(b[off..(off + X12_ISA_LEN)]) {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let f_start: u64 = off + ISA_SEP_OFFSETS[i] + 1u64
+            let f_end: u64 = f_start + ISA_FIELD_LENGTHS[i]
+            elements.push(x12_element_simple_owned(src[f_start..f_end].clone()))
+            i = i + 1u64
+        }
+        return X12Segment { id: "ISA", elements }
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
         let f_start: u64 = off + ISA_SEP_OFFSETS[i] + 1u64
         let f_end: u64 = f_start + ISA_FIELD_LENGTHS[i]
-        let text: str = slice_to_utf8_str(bytes, f_start, f_end)?
-        elements.push(X12Element.simple(text))
+        let text: str = slice_to_utf8_str(b, f_start, f_end)?
+        elements.push(x12_element_simple_owned(move text))
+        i = i + 1u64
     }
     X12Segment { id: "ISA", elements }
 }
 
-priv fn skip_x12_inter_segment_breaks(bytes: [u8], start: u64, seg_term: u8) -> u64 {
-    let n: u64 = bytes.len()
-    let pos: u64 = start
-    if seg_term == 10u8 {
-        // '\n' is the segment terminator itself; only skip a lone '\r' before a tag.
-        while pos < n && bytes[pos] == 13u8 {
-            pos += 1u64
+@inline
+@overflow(wrap)
+priv fn find_x12_id_end(b: [u8], start: u64, end: u64, elem_sep: u8) -> u64 fails { EdiError } {
+    let rem: u64 = end - start
+    if rem >= 3u64 {
+        if rem == 3u64 || b[start + 3u64] == elem_sep {
+            if is_x12_id_byte(b[start]) && is_x12_id_byte(b[start + 1u64]) && is_x12_id_byte(b[start + 2u64]) {
+                return start + 3u64
+            }
+            fail .InvalidSegmentId { at: start }
         }
-        return pos
     }
-    if seg_term == 13u8 {
-        // '\r' is the segment terminator; skip optional '\n' from CRLF pairs.
-        while pos < n && bytes[pos] == 10u8 {
-            pos += 1u64
+    if rem >= 2u64 {
+        if rem == 2u64 || b[start + 2u64] == elem_sep {
+            if is_x12_id_byte(b[start]) && is_x12_id_byte(b[start + 1u64]) {
+                return start + 2u64
+            }
+            fail .InvalidSegmentId { at: start }
         }
-        return pos
     }
-    while pos < n && (bytes[pos] == 13u8 || bytes[pos] == 10u8) {
-        pos += 1u64
-    }
-    pos
+    fail .InvalidSegmentId { at: start }
 }
 
-/// Parse one ASC X12 interchange starting at `start_off`, returning `(interchange, next_offset)`.
-priv fn parse_x12_one_at(bytes: [u8], start_off: u64) -> (X12Interchange, u64) fails { EdiError } {
-    let n: u64 = bytes.len()
-    let sub: [u8] = bytes[start_off..n]
-    let rel_off: u64 = skip_leading_ignorable(sub)
-    let off: u64 = start_off + rel_off
-    if off >= n {
-        fail .Empty
+// Classify envelope segment tag from raw bytes without string comparisons:
+// 0 = body, 1 = ISA, 2 = GS, 3 = ST, 4 = SE, 5 = GE, 6 = IEA
+@inline
+@overflow(wrap)
+priv fn classify_x12_tag(b: [u8], start: u64, id_end: u64) -> u8 {
+    let id_len: u64 = id_end - start
+    let c0: u8 = b[start]
+    if id_len == 3u64 {
+        if c0 == 73u8 && b[start + 2u64] == 65u8 {
+            let c1: u8 = b[start + 1u64]
+            if c1 == 69u8 { return 6u8 } // IEA
+            if c1 == 83u8 { return 1u8 } // ISA
+        }
+        return 0u8
     }
-    let delims: X12Delimiters = peek_x12_delimiters(bytes[off..n])?
-    let isa: X12Segment = parse_x12_isa_segment(bytes, off)?
+    // id_len == 2
+    if c0 == 83u8 {
+        let c1: u8 = b[start + 1u64]
+        if c1 == 84u8 { return 3u8 } // ST
+        if c1 == 69u8 { return 4u8 } // SE
+    } else if c0 == 71u8 {
+        let c1: u8 = b[start + 1u64]
+        if c1 == 83u8 { return 2u8 } // GS
+        if c1 == 69u8 { return 5u8 } // GE
+    }
+    0u8
+}
+
+/// Fast-path ASC X12 interchange parser over an already-validated UTF-8 `str` with pre-parsed `delims`.
+@overflow(wrap)
+priv fn parse_x12_one_at_utf8_with_delims(src: str, off: u64, delims: X12Delimiters) -> (X12Interchange, u64) fails { EdiError } {
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let isa: X12Segment = parse_x12_isa_utf8(src, b, off)?
 
     let pos: u64 = off + X12_ISA_LEN
-    let groups: Vec<X12FunctionalGroup> = Vec.new<X12FunctionalGroup>()
+    let seg_term: u8 = delims.segment
+    let elem_sep: u8 = delims.element
+    let sep_v32: simd<u8, 32> = std.simd.u8x32.splat(elem_sep)
+    let sep_v16: simd<u8, 16> = std.simd.u8x16.splat(elem_sep)
+    // Scan once across the interchange body for any composite/repetition delimiter.
+    let next_complex: u64 = find_next_x12_complex(b, pos, n, delims)
+
+    let groups: Vec<X12FunctionalGroup> = Vec.with_capacity<X12FunctionalGroup>(2u64)
     let cur_gs: Option<X12Segment> = .None
     let cur_txs: Vec<X12Transaction> = Vec.new<X12Transaction>()
     let cur_st: Option<X12Segment> = .None
@@ -448,54 +695,70 @@ priv fn parse_x12_one_at(bytes: [u8], start_off: u64) -> (X12Interchange, u64) f
     let iea_opt: Option<X12Segment> = .None
 
     while pos < n {
-        pos = skip_x12_inter_segment_breaks(bytes, pos, delims.segment)
+        if seg_term != 10u8 && seg_term != 13u8 {
+            while pos < n && (b[pos] == 10u8 || b[pos] == 13u8) {
+                pos = pos + 1u64
+            }
+        } else {
+            pos = skip_x12_inter_segment_breaks(b, pos, seg_term)
+        }
         if pos >= n {
             break
         }
-        // Locate segment terminator.
         let seg_start: u64 = pos
-        let term_pos: u64 = n
-        for i in seg_start..n {
-            if bytes[i] == delims.segment {
-                term_pos = i
-                break
-            }
-        }
+        let term_pos: u64 = std.bytes.find_byte(b, seg_start, n, seg_term)
         if term_pos == n {
             fail .UnterminatedSegment { at: seg_start }
         }
         let seg_end: u64 = term_pos
-        if delims.segment == 10u8 && seg_end > seg_start && bytes[seg_end - 1u64] == 13u8 {
-            seg_end -= 1u64
+        if seg_term == 10u8 && seg_end > seg_start && b[seg_end - 1u64] == 13u8 {
+            seg_end = seg_end - 1u64
         }
         pos = term_pos + 1u64
 
-        // Skip blank lines when '\n' is the segment terminator and trailing whitespace appears between segments.
         if seg_end == seg_start {
             continue
         }
 
-        let seg: X12Segment = parse_x12_segment_slice(bytes, seg_start, seg_end, delims)?
-        if seg.id == "ISA" {
+        let id_end: u64 = find_x12_id_end(b, seg_start, seg_end, elem_sep)?
+        let kind: u8 = classify_x12_tag(b, seg_start, id_end)
+        let seg: X12Segment = if seg_end <= next_complex {
+            parse_x12_segment_simple_utf8(src, b, seg_start, seg_end, id_end, elem_sep, sep_v32, sep_v16)
+        } else {
+            let s: X12Segment = parse_x12_segment_complex_utf8(src, b, seg_start, seg_end, id_end, delims)
+            if pos < n {
+                next_complex = find_next_x12_complex(b, pos, n, delims)
+            }
+            s
+        }
+
+        if kind == 0u8 {
+            if cur_st.is_none() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_body.push(move seg)
+        } else if kind == 1u8 {
             fail .UnexpectedSegment { at: seg_start }
-        } else if seg.id == "GS" {
+        } else if kind == 2u8 {
             if cur_gs.is_some() || cur_st.is_some() {
                 fail .UnexpectedSegment { at: seg_start }
             }
             cur_gs = .Some(move seg)
-        } else if seg.id == "ST" {
+            cur_txs = Vec.with_capacity<X12Transaction>(2u64)
+        } else if kind == 3u8 {
             if cur_gs.is_none() || cur_st.is_some() {
                 fail .UnexpectedSegment { at: seg_start }
             }
             cur_st = .Some(move seg)
-        } else if seg.id == "SE" {
+            cur_body = Vec.with_capacity<X12Segment>(32u64)
+        } else if kind == 4u8 {
             let taken_st: Option<X12Segment> = std.mem.replace(mut cur_st, .None)
             let .Some(st) = taken_st else {
                 fail .UnexpectedSegment { at: seg_start }
             }
             let body: Vec<X12Segment> = std.mem.replace(mut cur_body, Vec.new<X12Segment>())
             cur_txs.push(X12Transaction { st, segments: body, se: move seg })
-        } else if seg.id == "GE" {
+        } else if kind == 5u8 {
             if cur_st.is_some() {
                 fail .MissingEnvelopeSegment { scope: .X12Transaction, at: seg_start }
             }
@@ -505,7 +768,7 @@ priv fn parse_x12_one_at(bytes: [u8], start_off: u64) -> (X12Interchange, u64) f
             }
             let txs: Vec<X12Transaction> = std.mem.replace(mut cur_txs, Vec.new<X12Transaction>())
             groups.push(X12FunctionalGroup { gs, transactions: txs, ge: move seg })
-        } else if seg.id == "IEA" {
+        } else {
             if cur_st.is_some() {
                 fail .MissingEnvelopeSegment { scope: .X12Transaction, at: seg_start }
             }
@@ -514,11 +777,6 @@ priv fn parse_x12_one_at(bytes: [u8], start_off: u64) -> (X12Interchange, u64) f
             }
             iea_opt = .Some(move seg)
             break
-        } else {
-            if cur_st.is_none() {
-                fail .UnexpectedSegment { at: seg_start }
-            }
-            cur_body.push(move seg)
         }
     }
 
@@ -535,21 +793,276 @@ priv fn parse_x12_one_at(bytes: [u8], start_off: u64) -> (X12Interchange, u64) f
     (X12Interchange { delimiters: delims, isa, groups, iea }, pos)
 }
 
+/// Fast-path ASC X12 interchange parser over an already-validated UTF-8 `str`.
+@overflow(wrap)
+priv fn parse_x12_one_at_utf8(src: str, start_off: u64) -> (X12Interchange, u64) fails { EdiError } {
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let off: u64 = start_off + skip_leading_ignorable(b[start_off..n])
+    if off >= n {
+        fail .Empty
+    }
+    let delims: X12Delimiters = peek_x12_delimiters(b[off..n])?
+    parse_x12_one_at_utf8_with_delims(src, off, delims)?
+}
+
+@overflow(wrap)
+priv fn parse_x12_composite_slice(bytes: [u8], start: u64, end: u64, comp_sep: u8) -> X12Composite fails { EdiError } {
+    let first: u64 = std.bytes.find_byte(bytes, start, end, comp_sep)
+    if first == end {
+        let comps: Vec<str> = Vec.with_capacity<str>(1u64)
+        comps.push(slice_to_utf8_str(bytes, start, end)?)
+        return X12Composite { components: comps }
+    }
+    let comps: Vec<str> = Vec.with_capacity<str>(4u64)
+    comps.push(slice_to_utf8_str(bytes, start, first)?)
+    let cur: u64 = first + 1u64
+    while true {
+        let next: u64 = std.bytes.find_byte(bytes, cur, end, comp_sep)
+        comps.push(slice_to_utf8_str(bytes, cur, next)?)
+        if next == end {
+            break
+        }
+        cur = next + 1u64
+    }
+    X12Composite { components: comps }
+}
+
+@overflow(wrap)
+priv fn parse_x12_element_slice(bytes: [u8], start: u64, end: u64, delims: X12Delimiters) -> X12Element fails { EdiError } {
+    if start == end {
+        return x12_element_simple_owned("")
+    }
+    match delims.repetition {
+        .Some(rep_sep) => {
+            let first_rep: u64 = std.bytes.find_byte(bytes, start, end, rep_sep)
+            if first_rep == end {
+                let first_comp: u64 = std.bytes.find_byte(bytes, start, end, delims.component)
+                if first_comp == end {
+                    return x12_element_simple_owned(slice_to_utf8_str(bytes, start, end)?)
+                }
+                let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
+                reps.push(parse_x12_composite_slice(bytes, start, end, delims.component)?)
+                return X12Element { repetitions: reps, simple_value: "", has_simple: false }
+            }
+            let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(4u64)
+            reps.push(parse_x12_composite_slice(bytes, start, first_rep, delims.component)?)
+            let cur: u64 = first_rep + 1u64
+            while true {
+                let next: u64 = std.bytes.find_byte(bytes, cur, end, rep_sep)
+                reps.push(parse_x12_composite_slice(bytes, cur, next, delims.component)?)
+                if next == end { break }
+                cur = next + 1u64
+            }
+            X12Element { repetitions: reps, simple_value: "", has_simple: false }
+        },
+        .None => {
+            let first_comp: u64 = std.bytes.find_byte(bytes, start, end, delims.component)
+            if first_comp == end {
+                return x12_element_simple_owned(slice_to_utf8_str(bytes, start, end)?)
+            }
+            let reps: Vec<X12Composite> = Vec.with_capacity<X12Composite>(1u64)
+            reps.push(parse_x12_composite_slice(bytes, start, end, delims.component)?)
+            X12Element { repetitions: reps, simple_value: "", has_simple: false }
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn parse_x12_segment_slice(bytes: [u8], start: u64, end: u64, id_end: u64, delims: X12Delimiters) -> X12Segment fails { EdiError } {
+    let id: str = slice_to_utf8_str(bytes, start, id_end)?
+    if id_end >= end {
+        return X12Segment { id, elements: Vec.new<X12Element>() }
+    }
+    let elem_sep: u8 = delims.element
+    let cur: u64 = id_end + 1u64
+    let elements: Vec<X12Element> = Vec.with_capacity<X12Element>(estimate_x12_elem_cap(end - cur))
+    while true {
+        let next: u64 = std.bytes.find_byte(bytes, cur, end, elem_sep)
+        elements.push(parse_x12_element_slice(bytes, cur, next, delims)?)
+        if next == end {
+            break
+        }
+        cur = next + 1u64
+    }
+    X12Segment { id, elements }
+}
+
+priv fn parse_x12_isa_segment(bytes: [u8], off: u64) -> X12Segment fails { EdiError } {
+    // ISA has exactly 16 fixed-width atomic elements; ISA11 and ISA16 are NOT split on delimiters.
+    let elements: Vec<X12Element> = Vec.with_capacity<X12Element>(16u64)
+    for i in 0u64..16u64 {
+        let f_start: u64 = off + ISA_SEP_OFFSETS[i] + 1u64
+        let f_end: u64 = f_start + ISA_FIELD_LENGTHS[i]
+        let text: str = slice_to_utf8_str(bytes, f_start, f_end)?
+        elements.push(x12_element_simple_owned(move text))
+    }
+    X12Segment { id: "ISA", elements }
+}
+
+@inline
+@overflow(wrap)
+priv fn skip_x12_inter_segment_breaks(bytes: [u8], start: u64, seg_term: u8) -> u64 {
+    let n: u64 = bytes.len()
+    let pos: u64 = start
+    if seg_term == 10u8 {
+        while pos < n && bytes[pos] == 13u8 {
+            pos = pos + 1u64
+        }
+        return pos
+    }
+    if seg_term == 13u8 {
+        while pos < n && bytes[pos] == 10u8 {
+            pos = pos + 1u64
+        }
+        return pos
+    }
+    while pos < n && (bytes[pos] == 13u8 || bytes[pos] == 10u8) {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+/// Slow fallback parser for buffers containing invalid UTF-8 bytes (preserves exact error precedence).
+@overflow(wrap)
+priv fn parse_x12_one_at_slow(bytes: [u8], off: u64, delims: X12Delimiters) -> (X12Interchange, u64) fails { EdiError } {
+    let n: u64 = bytes.len()
+    let isa: X12Segment = parse_x12_isa_segment(bytes, off)?
+
+    let pos: u64 = off + X12_ISA_LEN
+    let seg_term: u8 = delims.segment
+    let elem_sep: u8 = delims.element
+    let groups: Vec<X12FunctionalGroup> = Vec.with_capacity<X12FunctionalGroup>(2u64)
+    let cur_gs: Option<X12Segment> = .None
+    let cur_txs: Vec<X12Transaction> = Vec.with_capacity<X12Transaction>(2u64)
+    let cur_st: Option<X12Segment> = .None
+    let cur_body: Vec<X12Segment> = Vec.with_capacity<X12Segment>(16u64)
+    let iea_opt: Option<X12Segment> = .None
+
+    while pos < n {
+        pos = skip_x12_inter_segment_breaks(bytes, pos, seg_term)
+        if pos >= n {
+            break
+        }
+        let seg_start: u64 = pos
+        let term_pos: u64 = std.bytes.find_byte(bytes, seg_start, n, seg_term)
+        if term_pos == n {
+            fail .UnterminatedSegment { at: seg_start }
+        }
+        let seg_end: u64 = term_pos
+        if seg_term == 10u8 && seg_end > seg_start && bytes[seg_end - 1u64] == 13u8 {
+            seg_end = seg_end - 1u64
+        }
+        pos = term_pos + 1u64
+
+        if seg_end == seg_start {
+            continue
+        }
+
+        let id_end: u64 = find_x12_id_end(bytes, seg_start, seg_end, elem_sep)?
+        let kind: u8 = classify_x12_tag(bytes, seg_start, id_end)
+        let seg: X12Segment = parse_x12_segment_slice(bytes, seg_start, seg_end, id_end, delims)?
+        if kind == 0u8 {
+            if cur_st.is_none() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_body.push(move seg)
+        } else if kind == 1u8 {
+            fail .UnexpectedSegment { at: seg_start }
+        } else if kind == 2u8 {
+            if cur_gs.is_some() || cur_st.is_some() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_gs = .Some(move seg)
+        } else if kind == 3u8 {
+            if cur_gs.is_none() || cur_st.is_some() {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            cur_st = .Some(move seg)
+        } else if kind == 4u8 {
+            let taken_st: Option<X12Segment> = std.mem.replace(mut cur_st, .None)
+            let .Some(st) = taken_st else {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            let body: Vec<X12Segment> = std.mem.replace(mut cur_body, Vec.with_capacity<X12Segment>(16u64))
+            cur_txs.push(X12Transaction { st, segments: body, se: move seg })
+        } else if kind == 5u8 {
+            if cur_st.is_some() {
+                fail .MissingEnvelopeSegment { scope: .X12Transaction, at: seg_start }
+            }
+            let taken_gs: Option<X12Segment> = std.mem.replace(mut cur_gs, .None)
+            let .Some(gs) = taken_gs else {
+                fail .UnexpectedSegment { at: seg_start }
+            }
+            let txs: Vec<X12Transaction> = std.mem.replace(mut cur_txs, Vec.with_capacity<X12Transaction>(2u64))
+            groups.push(X12FunctionalGroup { gs, transactions: txs, ge: move seg })
+        } else {
+            if cur_st.is_some() {
+                fail .MissingEnvelopeSegment { scope: .X12Transaction, at: seg_start }
+            }
+            if cur_gs.is_some() {
+                fail .MissingEnvelopeSegment { scope: .X12Group, at: seg_start }
+            }
+            iea_opt = .Some(move seg)
+            break
+        }
+    }
+
+    let .Some(iea) = iea_opt else {
+        if cur_st.is_some() {
+            fail .MissingEnvelopeSegment { scope: .X12Transaction, at: n }
+        }
+        if cur_gs.is_some() {
+            fail .MissingEnvelopeSegment { scope: .X12Group, at: n }
+        }
+        fail .MissingEnvelopeSegment { scope: .X12Interchange, at: n }
+    }
+
+    (X12Interchange { delimiters: delims, isa, groups, iea }, pos)
+}
+
+/// Parse one ASC X12 interchange starting at `start_off`, returning `(interchange, next_offset)`.
+priv fn parse_x12_one_at(bytes: [u8], start_off: u64) -> (X12Interchange, u64) fails { EdiError } {
+    let n: u64 = bytes.len()
+    let rel_off: u64 = skip_leading_ignorable(bytes[start_off..n])
+    let off: u64 = start_off + rel_off
+    if off >= n {
+        fail .Empty
+    }
+    let delims: X12Delimiters = peek_x12_delimiters(bytes[off..n])?
+    if (try std.bytes.to_str(bytes[off..n])) is .Ok(src) {
+        let (ic, rel_next): (X12Interchange, u64) = parse_x12_one_at_utf8_with_delims(src, 0u64, delims)?
+        return (ic, off + rel_next)
+    }
+    parse_x12_one_at_slow(bytes, off, delims)?
+}
+
 /// Parse a single ASC X12 interchange from raw bytes (`ISA`..`IEA`).
 /// Rejects trailing non-whitespace data after `IEA`; use `parse_x12_stream` for multi-interchange files.
 pub fn parse_x12(bytes: [u8]) -> X12Interchange fails { EdiError } {
     let (ic, next_pos): (X12Interchange, u64) = parse_x12_one_at(bytes, 0u64)?
     let n: u64 = bytes.len()
-    let tail: u64 = next_pos + skip_leading_ignorable(bytes[next_pos..n])
-    if tail < n {
-        fail .UnexpectedSegment { at: tail }
+    if next_pos < n {
+        let tail: u64 = next_pos + skip_leading_ignorable(bytes[next_pos..n])
+        if tail < n {
+            fail .UnexpectedSegment { at: tail }
+        }
     }
     ic
 }
 
 /// Parse a single ASC X12 interchange from a UTF-8 `str`.
 pub fn parse_x12_str(input: str) -> X12Interchange fails { EdiError } {
-    parse_x12(input)?
+    let (ic, next_pos): (X12Interchange, u64) = parse_x12_one_at_utf8(input, 0u64)?
+    let b: [u8] = input
+    let n: u64 = b.len()
+    if next_pos < n {
+        let tail: u64 = next_pos + skip_leading_ignorable(b[next_pos..n])
+        if tail < n {
+            fail .UnexpectedSegment { at: tail }
+        }
+    }
+    ic
 }
 
 /// Parse one or more concatenated ASC X12 interchanges from a single byte buffer.
@@ -560,6 +1073,17 @@ pub fn parse_x12_stream(bytes: [u8]) -> Vec<X12Interchange> fails { EdiError } {
         fail .Empty
     }
     let out: Vec<X12Interchange> = Vec.new<X12Interchange>()
+    if (try std.bytes.to_str(bytes[pos..n])) is .Ok(src) {
+        let sb: [u8] = src
+        let sn: u64 = sb.len()
+        let cur: u64 = 0u64
+        while cur < sn {
+            let (ic, next_pos): (X12Interchange, u64) = parse_x12_one_at_utf8(src, cur)?
+            out.push(move ic)
+            cur = next_pos + skip_leading_ignorable(sb[next_pos..sn])
+        }
+        return out
+    }
     while pos < n {
         let (ic, next_pos): (X12Interchange, u64) = parse_x12_one_at(bytes, pos)?
         out.push(move ic)
@@ -862,11 +1386,155 @@ pub fn collect_x12_issues(interchange: X12Interchange) -> Vec<ValidationIssue> {
 
 /// Validate all ASC X12 envelope invariants, fixed `ISA01..ISA16` widths, control-number parity
 /// (`ISA13 == IEA02`, `GS06 == GE02`, `ST02 == SE02`), and control counts (`SE01`, `GE01`, `IEA01`).
-/// Fails with the first detected `EdiError`.
+/// Fails with the first detected `EdiError` without allocating any `ValidationIssue` buffer.
+@overflow(wrap)
 pub fn validate_x12(interchange: X12Interchange) fails { EdiError } {
-    let issues: Vec<ValidationIssue> = collect_x12_issues(interchange)
-    if issues.get_view(0u64) is .Some(first) {
-        fail first.error
+    if !validate_x12_delims(interchange.delimiters) {
+        fail .ConflictingDelimiters { at: 0u64 }
+    }
+    if interchange.isa.id != "ISA" {
+        fail .InvalidIsaHeader { at: 0u64 }
+    }
+    if interchange.isa.elements.len() != 16u64 {
+        fail .InvalidIsaElementCount { expected: 16u64, found: interchange.isa.elements.len() }
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let val: view str = interchange.isa.field_str(i + 1u64) ?? ""
+        let want_len: u64 = ISA_FIELD_LENGTHS[i]
+        if val.len() != want_len {
+            fail .InvalidIsaFieldLength { field: (i + 1u64).to_u8(), expected: want_len, found: val.len() }
+        }
+        i = i + 1u64
+    }
+    let isa09: view str = interchange.isa.field_str(9u64) ?? ""
+    if !validate_isa_date(isa09) {
+        fail .InvalidIsaFieldValue { field: 9u8 }
+    }
+    let isa10: view str = interchange.isa.field_str(10u64) ?? ""
+    if !validate_isa_time(isa10) {
+        fail .InvalidIsaFieldValue { field: 10u8 }
+    }
+    let isa11: view str = interchange.isa.field_str(11u64) ?? ""
+    if isa11.byte(0u64) != interchange.delimiters.isa11_byte {
+        fail .InvalidIsaFieldValue { field: 11u8 }
+    }
+    let isa12: view str = interchange.isa.field_str(12u64) ?? ""
+    if parse_u64_strict(isa12).is_none() {
+        fail .InvalidIsaFieldValue { field: 12u8 }
+    }
+    let isa13: view str = interchange.isa.field_str(13u64) ?? ""
+    if parse_u64_strict(isa13).is_none() {
+        fail .InvalidIsaFieldValue { field: 13u8 }
+    }
+    let isa14: view str = interchange.isa.field_str(14u64) ?? ""
+    let b14: u8 = isa14.byte(0u64)
+    if b14 != 48u8 && b14 != 49u8 {
+        fail .InvalidIsaFieldValue { field: 14u8 }
+    }
+    let isa15: view str = interchange.isa.field_str(15u64) ?? ""
+    let b15: u8 = isa15.byte(0u64)
+    if b15 != 80u8 && b15 != 84u8 && b15 != 73u8 {
+        fail .InvalidIsaFieldValue { field: 15u8 }
+    }
+    let isa16: view str = interchange.isa.field_str(16u64) ?? ""
+    if isa16.byte(0u64) != interchange.delimiters.component {
+        fail .InvalidIsaFieldValue { field: 16u8 }
+    }
+
+    if interchange.iea.id != "IEA" {
+        fail .MissingEnvelopeSegment { scope: .X12Interchange, at: 0u64 }
+    }
+    let iea01: view str = interchange.iea.field_str(1u64) ?? ""
+    if iea01.is_empty() {
+        fail .MissingRequiredElement { scope: .X12Interchange, position: 1u8 }
+    }
+    let .Some(iea_decl) = parse_u64_strict(iea01) else {
+        fail .InvalidCountField { scope: .X12Interchange, index: 0u64 }
+    }
+    let n_groups: u64 = interchange.groups.len()
+    if iea_decl != n_groups {
+        fail .CountMismatch { scope: .X12Interchange, index: 0u64, declared: iea_decl, actual: n_groups }
+    }
+    let iea02: view str = interchange.iea.field_str(2u64) ?? ""
+    if iea02.is_empty() {
+        fail .MissingRequiredElement { scope: .X12Interchange, position: 2u8 }
+    }
+    if iea02 != isa13 {
+        fail .ControlNumberMismatch { scope: .X12Interchange, index: 0u64 }
+    }
+
+    let gi: u64 = 0u64
+    while gi < n_groups {
+        if interchange.groups.get_view(gi) is .Some(g) {
+            if g.gs.id != "GS" || g.ge.id != "GE" {
+                fail .MissingEnvelopeSegment { scope: .X12Group, at: gi }
+            }
+            if (g.gs.field_str(1u64) ?? "").is_empty() {
+                fail .MissingRequiredElement { scope: .X12Group, position: 1u8 }
+            }
+            let gs06: view str = g.gs.field_str(6u64) ?? ""
+            if gs06.is_empty() {
+                fail .MissingRequiredElement { scope: .X12Group, position: 6u8 }
+            }
+            if (g.gs.field_str(8u64) ?? "").is_empty() {
+                fail .MissingRequiredElement { scope: .X12Group, position: 8u8 }
+            }
+            let ge01: view str = g.ge.field_str(1u64) ?? ""
+            if ge01.is_empty() {
+                fail .MissingRequiredElement { scope: .X12Group, position: 1u8 }
+            }
+            let .Some(ge_decl) = parse_u64_strict(ge01) else {
+                fail .InvalidCountField { scope: .X12Group, index: gi }
+            }
+            let n_txs: u64 = g.transactions.len()
+            if ge_decl != n_txs {
+                fail .CountMismatch { scope: .X12Group, index: gi, declared: ge_decl, actual: n_txs }
+            }
+            let ge02: view str = g.ge.field_str(2u64) ?? ""
+            if ge02.is_empty() {
+                fail .MissingRequiredElement { scope: .X12Group, position: 2u8 }
+            }
+            if gs06 != ge02 {
+                fail .ControlNumberMismatch { scope: .X12Group, index: gi }
+            }
+
+            let ti: u64 = 0u64
+            while ti < n_txs {
+                if g.transactions.get_view(ti) is .Some(tx) {
+                    if tx.st.id != "ST" || tx.se.id != "SE" {
+                        fail .MissingEnvelopeSegment { scope: .X12Transaction, at: ti }
+                    }
+                    if (tx.st.field_str(1u64) ?? "").is_empty() {
+                        fail .MissingRequiredElement { scope: .X12Transaction, position: 1u8 }
+                    }
+                    let st02: view str = tx.st.field_str(2u64) ?? ""
+                    if st02.is_empty() {
+                        fail .MissingRequiredElement { scope: .X12Transaction, position: 2u8 }
+                    }
+                    let se01: view str = tx.se.field_str(1u64) ?? ""
+                    if se01.is_empty() {
+                        fail .MissingRequiredElement { scope: .X12Transaction, position: 1u8 }
+                    }
+                    let .Some(se_decl) = parse_u64_strict(se01) else {
+                        fail .InvalidCountField { scope: .X12Transaction, index: ti }
+                    }
+                    let actual_segs: u64 = tx.segments.len() + 2u64
+                    if se_decl != actual_segs {
+                        fail .CountMismatch { scope: .X12Transaction, index: ti, declared: se_decl, actual: actual_segs }
+                    }
+                    let se02: view str = tx.se.field_str(2u64) ?? ""
+                    if se02.is_empty() {
+                        fail .MissingRequiredElement { scope: .X12Transaction, position: 2u8 }
+                    }
+                    if st02 != se02 {
+                        fail .ControlNumberMismatch { scope: .X12Transaction, index: ti }
+                    }
+                }
+                ti = ti + 1u64
+            }
+        }
+        gi = gi + 1u64
     }
 }
 

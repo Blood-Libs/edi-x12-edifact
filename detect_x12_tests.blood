@@ -386,4 +386,17 @@ test "x12: 810 Invoice, 835 Remittance, collect_x12_issues multi-error audit, an
     bad_utf8.push_str("~SE*3*0001~GE*1*1~IEA*1*000000905~")
     let r_utf8: Result<X12Interchange, EdiError> = try parse_x12(bad_utf8.view_of())
     assert r_utf8 is .Err(.InvalidUtf8 { .. })
+
+    // Inline simple element logical Eq compatibility with explicit repetitions struct literal
+    let simple_el: X12Element = X12Element.simple("ABC")
+    let comps: Vec<str> = Vec.with_capacity<str>(1u64)
+    comps.push("ABC")
+    let comp_el: X12Element = X12Element.composite(move comps)
+    assert simple_el == comp_el
+    assert comp_el == simple_el
+    assert simple_el.value() == "ABC"
+    assert simple_el.component(0u64) == .Some("ABC")
+    assert simple_el.component(1u64) == .None
+    assert !simple_el.is_composite()
+    assert !simple_el.is_repeated()
 }

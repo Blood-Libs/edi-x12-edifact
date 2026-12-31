@@ -5,6 +5,10 @@ namespace edi_x12_edifact
 // --- ASC X12 JSON Bridge ---
 
 priv fn write_x12_element_json(mut w: std.json.Writer, el: X12Element) {
+    if el.has_simple {
+        w.str(el.simple_value)
+        return
+    }
     if el.repetitions.len() > 1u64 {
         w.begin_object()
         w.key("repetitions")
@@ -136,6 +140,10 @@ pub fn x12_to_json(interchange: X12Interchange) -> str {
 // --- UN/EDIFACT JSON Bridge ---
 
 priv fn write_edifact_element_json(mut w: std.json.Writer, el: EdifactDataElement) {
+    if el.has_simple {
+        w.str(el.simple_value)
+        return
+    }
     if el.components.len() > 1u64 {
         w.begin_array()
         for ci in 0u64..el.components.len() {
